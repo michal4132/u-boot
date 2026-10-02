@@ -13,13 +13,14 @@
 #include <part_efi.h>
 #include <u-boot/uuid.h>
 
-#define LBA			64 + 512 + 33
+#define LBA			(64 + BUF_SIZE / 512 + 33)
 
 #define RK_TAG			0xFCDC8C3B
 #define NFC_SYS_DATA_SIZE	4
 #define BLK_SIZE		2048
 #define STEP_SIZE		1024
-#define BUF_SIZE		512 * 512
+#define BUF_SIZE		(1U << 20)
+#define RKMTD_IMAGE_PAGES	(BUF_SIZE / BLK_SIZE)
 
 struct nand_para_info {
 	u8 id_bytes;
@@ -69,12 +70,17 @@ struct rkmtd_dev {
 	struct nand_para_info *info;
 	u16 page_table[512];
 	u32 idb_need_write_back;
-	struct bootblk idblock[5];
+	struct bootblk *idblock;
+	u32 write_pages[RKMTD_IMAGE_PAGES];
+	u32 read_pages[RKMTD_IMAGE_PAGES];
 	u32 blk_counter;
 	u32 boot_blks;
 	u32 offset;
 	u32 boot_size;
 	u32 lsb_mode;
+	u32 write_start;
+	u32 next_sector;
+	bool failed;
 };
 
 struct sector0 {

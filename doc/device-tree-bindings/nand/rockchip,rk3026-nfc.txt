@@ -1,0 +1,94 @@
+RK3026 boot NAND (U-Boot-specific restrictions)
+==============================================
+
+The rockchip,rk3026-nfc compatible uses the v6 Rockchip controller register
+layout. This initial port is limited to a single Micron 2c44444ba900 device,
+8192+744-byte pages, 256 pages/block, 4 GiB total. The controller
+uses polling, an "ahb" clock and the reg resource. The board establishes the
+pin mux and conservative 0x2082 timing without changing PLLs.
+
+Properties on nand@0:
+
+  reg = <0>;
+  nand-ecc-mode = "hw";
+  nand-ecc-strength = <40>;
+  nand-ecc-step-size = <1024>;
+  rockchip,boot-blks = <16>;
+  rockchip,boot-ecc-strength = <24>;
+  rockchip,boot-write-start = <2>;
+
+rockchip,boot-write-start is an optional RKMTD property: the first physical
+eraseblock of the contiguous bootloader slot. Default: zero. Blocks below it
+are still scanned read-only. The complete slot (1 MiB logical, extent derived
+from the chip's lower-page capacity) must fit below boot-blks. No arm command
+is required; a complete validated upload commits the image.
+Raw writes and OOB-only writes are refused, irrespective of RKMTD
+configuration. ECC page transfers use the normal NAND write semantics;
+bad-block checks belong to the caller, not the controller's page writer.
+
+rockchip,boot-write-start restricts RKMTD, not direct master-MTD access. The
+controller does not reserve the first two blocks. Read-only partition flags
+also do not protect the corresponding addresses through the master device.
+
+Boot reads transfer two BCH codewords (2048 logical bytes), padding the rest
+of the page in RAM with FF. Writes transfer all eight codewords; RKMTD pads
+its 2048-byte payload to the full page with FF and supplies lower-page placement
+and the ROM's next-page metadata. No FTL,
+automatic BBT creation or chip erase is enabled. Physical spare
+markers on the first, second and last pages are checked before erasure when
+no flash BBT is loaded. A loaded BBT supplies whole-chip bad-block information. The
+protected boot metadata is not a factory bad-block marker: vendor headers and
+continuation blocks use it for other purposes. Unreadable physical markers or
+full-page layouts occupying them are rejected conservatively. This is not a
+generic whole-chip format; ECC and exact metadata verification of newly written
+boot images remain mandatory.
+
+The default data ECC is BCH40/1024 (eight codewords); boot reads and writes
+switch to BCH24. The DMA spare-buffer stride follows the
+active strength: 128 bytes for ECC40, 64 for ECC24. ECC24-only DTs remain
+accepted for boot-only compatibility; loading the data BBT requires ECC40.
+The exact Micron ID/geometry gets a group-zero lower-page map in nand_micron.c.
+Upper-page pair relationships are not defined by this map.
+
+ECC40 data reads use the same feature-89 retry search as boot reads, with a
+strict less-than-30 correction threshold instead of boot's less-than-18.
+Only after all eight reads fail and mode zero is restored, a raw read checks
+for erased data, protected metadata, parity and spare tail. Boot reads never
+use this erased-page fallback.
+
+Optional data backend
+---------------------
+
+nand-on-flash-bbt opts into loading an EXISTING standard NAND flash BBT. This
+does not scan factory markers to create a table, assume all blocks good, or
+repair/scrub a table on probe. Without a loaded BBT, bad-block queries outside
+the boot area fail, so normal checked data operations are unavailable while
+the boot/RKMTD path remains usable. Direct page writes do not perform those
+queries. Importing the original bad-block map and provisioning both tables is
+a separate migration operation, not implemented or implied by the property.
+
+The format is versioned, mirrored, two bits per physical block, with in-band
+Bbt0 / 1tbB identifiers and a version byte at offset 4. The last four physical
+eraseblocks (8 MiB) are reserved; a table occupies one first/lower ECC40 page.
+No OOB bad-block markers are written. New data-block failures are persisted with
+the generic NAND BBT updater, without erasing the failing block. If persistence
+fails, the error is returned and further mark-bad requests are refused for
+that session. The RAM entry remains bad; other data transfers are not globally
+disabled. The generic updater does not relocate a failing BBT block automatically.
+
+After a successful load, normal bad-block checks reject bad and BBT-reserved
+blocks. The NAND core checks erases unless an explicit scrub was requested;
+the BBT updater may erase its reserved blocks. Page writes rely on the caller
+to check the destination. BBT placement is selected by the generic updater,
+not constrained to a page by the controller. Mark-bad requests on the boot
+prefix or BBT reserve remain refused.
+
+rk3026-power-sd.dts exposes a read-only 32 MiB boot prefix and a slc-mode
+partition named ubi at physical [0x02000000, 0xff800000). Its logical capacity
+is 2028 MiB, erase size 1 MiB, write size 8 KiB. The SLC partition translates
+logical pages through the Micron group-zero map. Direct master-MTD writes
+bypass this translation and are not restricted to lower pages by the controller.
+Direct mtd_write()/mtd_write_oob() calls also bypass bad-block and BBT-reserve
+checks, unlike commands which explicitly check their destinations. Such writes
+can damage the overlapping SLC view or BBT. Use the ubi partition for data access.
+UBI attach may write and must not implicitly migrate existing vendor data.

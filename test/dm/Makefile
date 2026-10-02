@@ -134,6 +134,11 @@ obj-$(CONFIG_DM_RESET) += reset.o
 obj-$(CONFIG_SYSRESET) += sysreset.o
 obj-$(CONFIG_DM_REGULATOR) += regulator.o
 obj-$(CONFIG_CMD_RKMTD) += rkmtd.o
+obj-$(CONFIG_MTD_PARTITIONS) += mtdslc.o
+ifeq ($(CONFIG_MTD_PARTITIONS),y)
+obj-$(CONFIG_DFU_MTD) += dfu_mtd.o
+endif
+obj-$(CONFIG_MTD_RAW_NAND) += nand_bbt.o
 obj-$(CONFIG_$(PHASE_)DM_RNG) += rng.o
 obj-$(CONFIG_DM_RTC) += rtc.o
 obj-$(CONFIG_SCMI_FIRMWARE) += scmi.o

@@ -14,7 +14,7 @@
 #include <linux/compiler_attributes.h>
 
 /*
- * Output = SHA-256( input buffer ). Trigger the watchdog every 'chunk_sz'
+ * Output = SHA-256( input buffer ). Service scheduled tasks every 'chunk_sz'
  * bytes of input processed.
  */
 void sha256_csum_wd(const unsigned char *input, unsigned int ilen,
@@ -22,7 +22,8 @@ void sha256_csum_wd(const unsigned char *input, unsigned int ilen,
 {
 	sha256_context ctx;
 #if !defined(USE_HOSTCC) && \
-	(defined(CONFIG_HW_WATCHDOG) || defined(CONFIG_WATCHDOG))
+	(defined(CONFIG_HW_WATCHDOG) || defined(CONFIG_WATCHDOG) || \
+	 CONFIG_IS_ENABLED(CYCLIC))
 	const unsigned char *end;
 	unsigned char *curr;
 	int chunk;
@@ -31,7 +32,8 @@ void sha256_csum_wd(const unsigned char *input, unsigned int ilen,
 	sha256_starts(&ctx);
 
 #if !defined(USE_HOSTCC) && \
-	(defined(CONFIG_HW_WATCHDOG) || defined(CONFIG_WATCHDOG))
+	(defined(CONFIG_HW_WATCHDOG) || defined(CONFIG_WATCHDOG) || \
+	 CONFIG_IS_ENABLED(CYCLIC))
 	curr = (unsigned char *)input;
 	end = input + ilen;
 	while (curr < end) {

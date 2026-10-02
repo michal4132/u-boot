@@ -27,3 +27,7 @@ struct rs232_emu{
 		unsigned char parity;
 		unsigned char data_bits;
 }__attribute__((packed));
+
+/* Temporarily release the USB controller for another download gadget. */
+int usb_acm_suspend(void);
+int usb_acm_resume(void);

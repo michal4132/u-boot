@@ -266,6 +266,7 @@ config SYS_64BIT_LBA
 
 config RKMTD
 	bool "Rockchip rkmtd virtual block device"
+	select BLK
 	select DEVRES
 	select RANDOM_UUID
 	help

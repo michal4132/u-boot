@@ -211,6 +211,9 @@ static int read_bbt(struct mtd_info *mtd, uint8_t *buf, int page, int num,
 			}
 		}
 
+		if (retlen != len)
+			return -EIO;
+
 		/* Analyse data */
 		for (i = 0; i < len; i++) {
 			uint8_t dat = buf[i];
@@ -292,12 +295,16 @@ static int scan_read_data(struct mtd_info *mtd, uint8_t *buf, loff_t offs,
 {
 	size_t retlen;
 	size_t len;
+	int ret;
 
 	len = td->len;
 	if (td->options & NAND_BBT_VERSION)
 		len++;
 
-	return mtd_read(mtd, offs, len, &retlen, buf);
+	ret = mtd_read(mtd, offs, len, &retlen, buf);
+	if ((!ret || mtd_is_bitflip(ret)) && retlen != len)
+		return -EIO;
+	return ret;
 }
 
 /**
@@ -333,6 +340,8 @@ static int scan_read_oob(struct mtd_info *mtd, uint8_t *buf, loff_t offs,
 			else if (mtd_is_eccerr(res) || !ret)
 				ret = res;
 		}
+		if (ops.retlen != ops.len || ops.oobretlen != ops.ooblen)
+			return -EIO;
 
 		buf += mtd->oobsize + mtd->writesize;
 		len -= mtd->writesize;
@@ -355,6 +364,7 @@ static int scan_write_bbt(struct mtd_info *mtd, loff_t offs, size_t len,
 			  uint8_t *buf, uint8_t *oob)
 {
 	struct mtd_oob_ops ops;
+	int ret;
 
 	ops.mode = MTD_OPS_PLACE_OOB;
 	ops.ooboffs = 0;
@@ -363,7 +373,10 @@ static int scan_write_bbt(struct mtd_info *mtd, loff_t offs, size_t len,
 	ops.oobbuf = oob;
 	ops.len = len;
 
-	return mtd_write_oob(mtd, offs, &ops);
+	ret = mtd_write_oob(mtd, offs, &ops);
+	if (!ret && (ops.retlen != len || (oob && ops.oobretlen != ops.ooblen)))
+		return -EIO;
+	return ret;
 }
 
 static u32 bbt_get_ver_offs(struct mtd_info *mtd, struct nand_bbt_descr *td)
@@ -385,15 +398,18 @@ static u32 bbt_get_ver_offs(struct mtd_info *mtd, struct nand_bbt_descr *td)
  * Read the bad block table(s) for all chips starting at a given page. We
  * assume that the bbt bits are in consecutive order.
  */
-static void read_abs_bbts(struct mtd_info *mtd, uint8_t *buf,
+static int read_abs_bbts(struct mtd_info *mtd, uint8_t *buf,
 			  struct nand_bbt_descr *td, struct nand_bbt_descr *md)
 {
 	struct nand_chip *this = mtd_to_nand(mtd);
+	int ret;
 
 	/* Read the primary version, if available */
 	if (td->options & NAND_BBT_VERSION) {
-		scan_read(mtd, buf, (loff_t)td->pages[0] << this->page_shift,
+		ret = scan_read(mtd, buf, (loff_t)td->pages[0] << this->page_shift,
 			      mtd->writesize, td);
+		if (ret && !mtd_is_bitflip(ret))
+			return ret;
 		td->version[0] = buf[bbt_get_ver_offs(mtd, td)];
 		pr_info("Bad block table at page %d, version 0x%02X\n",
 			 td->pages[0], td->version[0]);
@@ -401,12 +417,15 @@ static void read_abs_bbts(struct mtd_info *mtd, uint8_t *buf,
 
 	/* Read the mirror version, if available */
 	if (md && (md->options & NAND_BBT_VERSION)) {
-		scan_read(mtd, buf, (loff_t)md->pages[0] << this->page_shift,
+		ret = scan_read(mtd, buf, (loff_t)md->pages[0] << this->page_shift,
 			      mtd->writesize, md);
+		if (ret && !mtd_is_bitflip(ret))
+			return ret;
 		md->version[0] = buf[bbt_get_ver_offs(mtd, md)];
 		pr_info("Bad block table at page %d, version 0x%02X\n",
 			 md->pages[0], md->version[0]);
 	}
+	return 0;
 }
 
 /* Scan a given block partially */
@@ -524,7 +543,7 @@ static int create_bbt(struct mtd_info *mtd, uint8_t *buf,
 static int search_bbt(struct mtd_info *mtd, uint8_t *buf, struct nand_bbt_descr *td)
 {
 	struct nand_chip *this = mtd_to_nand(mtd);
-	int i, chips;
+	int i, chips, ret;
 	int startblock, block, dir;
 	int scanlen = mtd->writesize + mtd->oobsize;
 	int bbtblocks;
@@ -560,7 +579,11 @@ static int search_bbt(struct mtd_info *mtd, uint8_t *buf, struct nand_bbt_descr 
 			loff_t offs = (loff_t)actblock << this->bbt_erase_shift;
 
 			/* Read first page */
-			scan_read(mtd, buf, offs, mtd->writesize, td);
+			ret = scan_read(mtd, buf, offs, mtd->writesize, td);
+			if (mtd_is_eccerr(ret))
+				continue;
+			if (ret && !mtd_is_bitflip(ret))
+				return ret;
 			if (!check_pattern(buf, scanlen, mtd->writesize, td)) {
 				td->pages[i] = actblock << blocktopage;
 				if (td->options & NAND_BBT_VERSION) {
@@ -592,16 +615,21 @@ static int search_bbt(struct mtd_info *mtd, uint8_t *buf, struct nand_bbt_descr 
  *
  * Search and read the bad block table(s).
  */
-static void search_read_bbts(struct mtd_info *mtd, uint8_t *buf,
+static int search_read_bbts(struct mtd_info *mtd, uint8_t *buf,
 			     struct nand_bbt_descr *td,
 			     struct nand_bbt_descr *md)
 {
+	int ret;
+
 	/* Search the primary table */
-	search_bbt(mtd, buf, td);
+	ret = search_bbt(mtd, buf, td);
+	if (ret)
+		return ret;
 
 	/* Search the mirror table */
 	if (md)
-		search_bbt(mtd, buf, md);
+		return search_bbt(mtd, buf, md);
+	return 0;
 }
 
 /**
@@ -889,13 +917,18 @@ static int check_create(struct mtd_info *mtd, uint8_t *buf, struct nand_bbt_desc
 		}
 
 		if (create) {
+			if (this->bbt_options & NAND_BBT_LOAD_ONLY)
+				return -ENODATA;
 			/* Create the bad block table by scanning the device? */
 			if (!(td->options & NAND_BBT_CREATE))
 				continue;
 
 			/* Create the table in memory by scanning the chip(s) */
-			if (!(this->bbt_options & NAND_BBT_CREATE_EMPTY))
-				create_bbt(mtd, buf, bd, chipsel);
+			if (!(this->bbt_options & NAND_BBT_CREATE_EMPTY)) {
+				res = create_bbt(mtd, buf, bd, chipsel);
+				if (res)
+					return res;
+			}
 
 			td->version[i] = 1;
 			if (md)
@@ -912,6 +945,8 @@ static int check_create(struct mtd_info *mtd, uint8_t *buf, struct nand_bbt_desc
 				i--;
 				continue;
 			}
+			if (res && !mtd_is_bitflip(res))
+				return res;
 		}
 		/* If they weren't versioned, read both */
 		if (rd2) {
@@ -923,6 +958,8 @@ static int check_create(struct mtd_info *mtd, uint8_t *buf, struct nand_bbt_desc
 				i--;
 				continue;
 			}
+			if (res2 && !mtd_is_bitflip(res2))
+				return res2;
 		}
 
 		/* Scrub the flash table(s)? */
@@ -931,9 +968,14 @@ static int check_create(struct mtd_info *mtd, uint8_t *buf, struct nand_bbt_desc
 
 		/* Update version numbers before writing */
 		if (md) {
-			td->version[i] = max(td->version[i], md->version[i]);
+			/* rd was selected using the wrapping 8-bit version counter. */
+			td->version[i] = rd ? rd->version[i] :
+				max(td->version[i], md->version[i]);
 			md->version[i] = td->version[i];
 		}
+
+		if (this->bbt_options & NAND_BBT_LOAD_ONLY)
+			continue;
 
 		/* Write the bad block table to the device? */
 		if ((writeops & 0x01) && (td->options & NAND_BBT_WRITE)) {
@@ -984,7 +1026,8 @@ static void mark_bbt_region(struct mtd_info *mtd, struct nand_bbt_descr *td)
 			oldval = bbt_get_entry(this, block);
 			bbt_mark_entry(this, block, BBT_BLOCK_RESERVED);
 			if ((oldval != BBT_BLOCK_RESERVED) &&
-					td->reserved_block_code)
+			    td->reserved_block_code &&
+			    !(this->bbt_options & NAND_BBT_LOAD_ONLY))
 				nand_update_bbt(mtd, (loff_t)block <<
 						this->bbt_erase_shift);
 			continue;
@@ -1006,7 +1049,8 @@ static void mark_bbt_region(struct mtd_info *mtd, struct nand_bbt_descr *td)
 		 * new ones have been marked, then we need to update the stored
 		 * bbts.  This should only happen once.
 		 */
-		if (update && td->reserved_block_code)
+		if (update && td->reserved_block_code &&
+		    !(this->bbt_options & NAND_BBT_LOAD_ONLY))
 			nand_update_bbt(mtd, (loff_t)(block - 1) <<
 					this->bbt_erase_shift);
 	}
@@ -1076,7 +1120,7 @@ static int nand_scan_bbt(struct mtd_info *mtd, struct nand_bbt_descr *bd)
 {
 	struct nand_chip *this = mtd_to_nand(mtd);
 	int len, res;
-	uint8_t *buf;
+	uint8_t *buf = NULL;
 	struct nand_bbt_descr *td = this->bbt_td;
 	struct nand_bbt_descr *md = this->bbt_md;
 
@@ -1094,6 +1138,10 @@ static int nand_scan_bbt(struct mtd_info *mtd, struct nand_bbt_descr *bd)
 	 * memory based bad block table.
 	 */
 	if (!td) {
+		if (this->bbt_options & NAND_BBT_LOAD_ONLY) {
+			res = -EINVAL;
+			goto err;
+		}
 		if ((res = nand_memory_bbt(mtd, bd))) {
 			pr_err("nand_bbt: can't scan flash and build the RAM-based BBT\n");
 			goto err;
@@ -1114,11 +1162,13 @@ static int nand_scan_bbt(struct mtd_info *mtd, struct nand_bbt_descr *bd)
 
 	/* Is the bbt at a given page? */
 	if (td->options & NAND_BBT_ABSPAGE) {
-		read_abs_bbts(mtd, buf, td, md);
+		res = read_abs_bbts(mtd, buf, td, md);
 	} else {
 		/* Search the bad block table using a pattern in oob */
-		search_read_bbts(mtd, buf, td, md);
+		res = search_read_bbts(mtd, buf, td, md);
 	}
+	if (res)
+		goto err;
 
 	res = check_create(mtd, buf, bd);
 	if (res)
@@ -1133,6 +1183,7 @@ static int nand_scan_bbt(struct mtd_info *mtd, struct nand_bbt_descr *bd)
 	return 0;
 
 err:
+	vfree(buf);
 	kfree(this->bbt);
 	this->bbt = NULL;
 	return res;
@@ -1154,6 +1205,8 @@ static int nand_update_bbt(struct mtd_info *mtd, loff_t offs)
 	struct nand_bbt_descr *td = this->bbt_td;
 	struct nand_bbt_descr *md = this->bbt_md;
 
+	if (this->bbt_options & NAND_BBT_LOAD_ONLY)
+		return -EROFS;
 	if (!this->bbt || !td)
 		return -EINVAL;
 
@@ -1363,6 +1416,8 @@ int nand_markbad_bbt(struct mtd_info *mtd, loff_t offs)
 	struct nand_chip *this = mtd_to_nand(mtd);
 	int block, ret = 0;
 
+	if (this->bbt_options & NAND_BBT_LOAD_ONLY)
+		return -EROFS;
 	block = (int)(offs >> this->bbt_erase_shift);
 
 	/* Mark bad block in memory */

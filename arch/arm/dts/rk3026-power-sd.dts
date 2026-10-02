@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/dts-v1/;
+
+/ {
+	model = "Power SD RK3026 tablet";
+	compatible = "power-sd,rk3026-tablet", "rockchip,rk3026";
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+	aliases {
+		timer0 = &timer0;
+		usb0 = &usb_otg;
+	};
+
+	chosen {
+		tick-timer = &timer0;
+	};
+
+	memory@60000000 {
+		device_type = "memory";
+		reg = <0x60000000 0x20000000>;
+	};
+
+	xin24m: clock-24m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+	};
+
+	hclk: clock-hclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <96000000>;
+	};
+
+	timer0: timer@20044000 {
+		compatible = "rockchip,rk3288-timer";
+		reg = <0x20044000 0x20>;
+		clocks = <&xin24m>;
+		clock-frequency = <24000000>;
+	};
+
+	nand-controller@10500000 {
+		compatible = "rockchip,rk3026-nfc";
+		reg = <0x10500000 0x4000>;
+		clocks = <&hclk>;
+		clock-names = "ahb";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		nand@0 {
+			reg = <0>;
+			nand-ecc-mode = "hw";
+			nand-ecc-strength = <40>;
+			nand-ecc-step-size = <1024>;
+			nand-is-boot-medium;
+			rockchip,boot-blks = <16>;
+			/* Preserve the two vendor parameter blocks. */
+			rockchip,boot-write-start = <2>;
+			rockchip,boot-ecc-strength = <24>;
+			/* Data access requires an existing checked flash BBT. */
+			nand-on-flash-bbt;
+
+			partitions {
+				compatible = "fixed-partitions";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				partition@0 {
+					label = "boot-reserved";
+					reg = <0 0x02000000>;
+					read-only;
+				};
+
+				partition@2000000 {
+					label = "ubi";
+					reg = <0x02000000 0xfd800000>;
+					slc-mode;
+				};
+
+				/* Last four physical blocks belong to the NAND BBT. */
+			};
+		};
+	};
+
+	usb_otg: usb@10180000 {
+		compatible = "snps,dwc2";
+		reg = <0x10180000 0x40000>;
+		clocks = <&hclk>;
+		clock-names = "otg";
+		dr_mode = "peripheral";
+		g-np-tx-fifo-size = <16>;
+		g-rx-fifo-size = <256>;
+		g-tx-fifo-size = <128 128 16 16 16 16>;
+		maximum-speed = "high-speed";
+		status = "okay";
+	};
+};

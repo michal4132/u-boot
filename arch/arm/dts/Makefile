@@ -20,6 +20,8 @@ dtb-$(CONFIG_TARGET_HIKEY960) += hi3660-hikey960.dtb
 
 dtb-$(CONFIG_TARGET_POPLAR) += hi3798cv200-poplar.dtb
 
+dtb-$(CONFIG_TARGET_POWER_SD_RK3026) += rk3026-power-sd.dtb rk3026-binman.dtb
+
 dtb-$(CONFIG_ARCH_EXYNOS5) += exynos5250-arndale.dtb \
 	exynos5250-snow.dtb \
 	exynos5250-spring.dtb \

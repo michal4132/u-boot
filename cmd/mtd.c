@@ -170,6 +170,12 @@ static void mtd_show_device(struct mtd_info *mtd)
 
 	printf("  - block size: 0x%x bytes\n", mtd->erasesize);
 	printf("  - min I/O: 0x%x bytes\n", mtd->writesize);
+	printf("  - size: 0x%llx bytes\n", mtd->size);
+	printf("  - flags: 0x%x%s\n", mtd->flags,
+	       mtd->flags & MTD_SLC_ON_MLC_EMULATION ? " (SLC-on-MLC emulation)" : "");
+	if (mtd->parent)
+		printf("  - parent MTD: %s, offset: 0x%llx\n",
+		       mtd->parent->name, mtd->offset);
 
 	if (mtd->oobsize) {
 		printf("  - OOB size: %u bytes\n", mtd->oobsize);
@@ -427,6 +433,17 @@ static int do_mtd_list(struct cmd_tbl *cmdtp, int flag, int argc,
 	struct mtd_info *mtd;
 	int dev_nb = 0;
 
+	if (argc > 2)
+		return CMD_RET_USAGE;
+	if (argc == 2) {
+		mtd = get_mtd_by_name(argv[1]);
+		if (IS_ERR_OR_NULL(mtd))
+			return CMD_RET_FAILURE;
+		mtd_show_device(mtd);
+		put_mtd_device(mtd);
+		return CMD_RET_SUCCESS;
+	}
+
 	/* Ensure all devices (and their partitions) are probed */
 	mtd_probe_devices();
 
@@ -470,8 +487,9 @@ static int do_mtd_io(struct cmd_tbl *cmdtp, int flag, int argc,
 		     char *const argv[])
 {
 	bool dump, read, raw, woob, benchmark, write_empty_pages, has_pages = false;
+	bool first_block = true;
 	u64 start_off, off, len, remaining, default_len, speed, user_addr = 0;
-	unsigned long bench_start, bench_end;
+	unsigned long bench_start = 0, bench_end;
 	struct mtd_oob_ops io_op = {};
 	uint npages;
 	const char *cmd = argv[0];
@@ -521,8 +539,17 @@ static int do_mtd_io(struct cmd_tbl *cmdtp, int flag, int argc,
 
 	default_len = dump ? mtd->writesize : mtd->size;
 	len = argc > 1 ? hextoul(argv[1], NULL) : default_len;
+	if (!len || start_off >= mtd->size || len > mtd->size - start_off) {
+		printf("Operation outside MTD device\n");
+		ret = CMD_RET_FAILURE;
+		goto out_put_mtd;
+	}
 	if (!mtd_is_aligned_with_min_io_size(mtd, len)) {
 		len = round_up(len, mtd->writesize);
+		if (!len || len > mtd->size - start_off) {
+			ret = CMD_RET_FAILURE;
+			goto out_put_mtd;
+		}
 		printf("Size not on a page boundary (0x%x), rounding to 0x%llx\n",
 		       mtd->writesize, len);
 	}
@@ -557,10 +584,7 @@ static int do_mtd_io(struct cmd_tbl *cmdtp, int flag, int argc,
 	io_op.datbuf = buf;
 	io_op.oobbuf = woob ? &buf[len] : NULL;
 
-	/* Search for the first good block after the given offset */
 	off = start_off;
-	while (mtd_block_isbad(mtd, off))
-		off += mtd->erasesize;
 
 	led_activity_blink();
 
@@ -569,29 +593,52 @@ static int do_mtd_io(struct cmd_tbl *cmdtp, int flag, int argc,
 
 	/* Loop over the pages to do the actual read/write */
 	while (remaining) {
+		if (off >= mtd->size || io_op.len > mtd->size - off) {
+			ret = -ENOSPC;
+			break;
+		}
 		/* Skip the block if it is bad */
-		if (mtd_is_aligned_with_block_size(mtd, off) &&
-		    mtd_block_isbad(mtd, off)) {
-			off += mtd->erasesize;
-			continue;
+		if (first_block || mtd_is_aligned_with_block_size(mtd, off)) {
+			ret = mtd_block_isbad(mtd, off);
+			if (ret < 0)
+				break;
+			if (ret) {
+				if (mtd->erasesize > mtd->size - off) {
+					ret = -ENOSPC;
+					break;
+				}
+				off += mtd->erasesize;
+				continue;
+			}
+			first_block = false;
 		}
 
+		io_op.retlen = io_op.oobretlen = 0;
 		if (read)
 			ret = mtd_read_oob(mtd, off, &io_op);
 		else
 			ret = mtd_special_write_oob(mtd, off, &io_op,
 						    write_empty_pages, woob);
 
-		if (ret) {
+		if (ret && !(read && mtd_is_bitflip(ret))) {
 			printf("Failure while %s at offset 0x%llx\n",
 			       read ? "reading" : "writing", off);
 			break;
 		}
+		if (io_op.retlen != io_op.len || io_op.oobretlen != io_op.ooblen) {
+			printf("Incomplete transfer at offset 0x%llx\n", off);
+			ret = -EIO;
+			break;
+		}
+		if (ret)
+			printf("Corrected ECC warning at offset 0x%llx\n", off);
+		ret = 0;
 
 		off += io_op.retlen;
 		remaining -= io_op.retlen;
 		io_op.datbuf += io_op.retlen;
-		io_op.oobbuf += io_op.oobretlen;
+		if (io_op.oobbuf)
+			io_op.oobbuf += io_op.oobretlen;
 	}
 
 	if (benchmark && bench_start) {
@@ -663,6 +710,11 @@ static int do_mtd_erase(struct cmd_tbl *cmdtp, int flag, int argc,
 		ret = CMD_RET_FAILURE;
 		goto out_put_mtd;
 	}
+	if (!len || off >= mtd->size || len > mtd->size - off) {
+		printf("Erase outside MTD device\n");
+		ret = CMD_RET_FAILURE;
+		goto out_put_mtd;
+	}
 
 	printf("Erasing 0x%08llx ... 0x%08llx (%d eraseblock(s))\n",
 	       off, off + len - 1, mtd_div_by_eb(len, mtd));
@@ -679,8 +731,7 @@ static int do_mtd_erase(struct cmd_tbl *cmdtp, int flag, int argc,
 			if (ret < 0) {
 				printf("Failed to get bad block at 0x%08llx\n",
 				       erase_op.addr);
-				ret = CMD_RET_FAILURE;
-				goto out_put_mtd;
+				break;
 			}
 
 			if (ret > 0) {
@@ -693,9 +744,13 @@ static int do_mtd_erase(struct cmd_tbl *cmdtp, int flag, int argc,
 			}
 		}
 
+		erase_op.state = 0;
 		ret = mtd_erase(mtd, &erase_op);
-		if (ret && ret != -EIO)
+		if (ret || erase_op.state == MTD_ERASE_FAILED) {
+			if (!ret)
+				ret = -EIO;
 			break;
+		}
 
 		len -= mtd->erasesize;
 		erase_op.addr += mtd->erasesize;
@@ -703,7 +758,7 @@ static int do_mtd_erase(struct cmd_tbl *cmdtp, int flag, int argc,
 
 	led_activity_off();
 
-	if (ret && ret != -EIO)
+	if (ret)
 		ret = CMD_RET_FAILURE;
 	else
 		ret = CMD_RET_SUCCESS;
@@ -1216,7 +1271,7 @@ static int mtd_name_complete(int argc, char *const argv[], char last_char,
 
 U_BOOT_LONGHELP(mtd,
 	"- generic operations on memory technology devices\n\n"
-	"mtd list\n"
+	"mtd list [<name>]\n"
 	"mtd read[.raw][.oob][.benchmark]                <name> <addr> [<off> [<size>]]\n"
 	"mtd dump[.raw][.oob]                            <name>        [<off> [<size>]]\n"
 	"mtd write[.raw][.oob][.dontskipff][.benchmark]  <name> <addr> [<off> [<size>]]\n"
@@ -1263,7 +1318,7 @@ U_BOOT_CMD_WITH_SUBCMDS(mtd, "MTD utils", mtd_help_text,
 		U_BOOT_SUBCMD_MKENT(otplock, 4, 1, do_mtd_otp_lock),
 		U_BOOT_SUBCMD_MKENT(otpinfo, 3, 1, do_mtd_otp_info),
 #endif
-		U_BOOT_SUBCMD_MKENT(list, 1, 1, do_mtd_list),
+		U_BOOT_SUBCMD_MKENT(list, 2, 1, do_mtd_list),
 		U_BOOT_SUBCMD_MKENT_COMPLETE(read, 5, 0, do_mtd_io,
 					     mtd_name_complete),
 		U_BOOT_SUBCMD_MKENT_COMPLETE(write, 5, 0, do_mtd_io,

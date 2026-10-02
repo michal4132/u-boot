@@ -32,6 +32,7 @@
 #include <linux/bitfield.h>
 #include <linux/errno.h>
 #include <linux/list.h>
+#include <linux/iopoll.h>
 
 #include <linux/usb/ch9.h>
 #include <linux/usb/otg.h>
@@ -88,7 +89,6 @@ static const char ep0name[] = "ep0-control";
 static unsigned int ep0_fifo_size = 64;
 static unsigned int ep_fifo_size =  512;
 static unsigned int ep_fifo_size2 = 1024;
-static int reset_available = 1;
 
 static struct usb_ctrlrequest *usb_ctrl;
 static dma_addr_t usb_ctrl_dma_addr;
@@ -117,7 +117,8 @@ static void stop_activity(struct dwc2_udc *dev,
 			  struct usb_gadget_driver *driver);
 static int udc_enable(struct dwc2_udc *dev);
 static void udc_set_address(struct dwc2_udc *dev, unsigned char address);
-static void reconfig_usbd(struct dwc2_udc *dev);
+static int reconfig_usbd(struct dwc2_udc *dev, bool usb_reset);
+static void dwc2_udc_quiesce(struct dwc2_udc *dev);
 static void set_max_pktsize(struct dwc2_udc *dev, enum usb_device_speed speed);
 static void nuke(struct dwc2_ep *ep, int status);
 static int dwc2_udc_set_halt(struct usb_ep *_ep, int value);
@@ -170,14 +171,43 @@ __weak void otg_phy_off(struct dwc2_udc *dev) {}
 
 #include "dwc2_udc_otg_xfer_dma.c"
 
+/* Stop bus mastering before disconnect callbacks release DMA buffers. */
+static void dwc2_udc_quiesce(struct dwc2_udc *dev)
+{
+	u32 value;
+	int ret;
+
+	dev->pullup_on = false;
+	setbits_le32(&reg->device_regs.dctl, DCTL_SFTDISCON);
+	writel(0, &reg->global_regs.gintmsk);
+	writel(0, &reg->device_regs.daintmsk);
+	clrbits_le32(&reg->global_regs.gahbcfg,
+		    GAHBCFG_DMA_EN | GAHBCFG_GLBL_INTR_EN);
+	ret = readl_poll_timeout(&reg->global_regs.grstctl, value,
+				value & GRSTCTL_AHBIDLE, 10000);
+	if (ret) {
+		/* A stuck master must not outlive the buffers we are releasing. */
+		ret = dwc2_core_reset(reg);
+		setbits_le32(&reg->device_regs.dctl, DCTL_SFTDISCON);
+		writel(0, &reg->global_regs.gahbcfg);
+		if (ret)
+			panic("DWC2: cannot stop DMA; refusing gadget teardown\n");
+	}
+}
+
 /*
  *	udc_disable - disable USB device controller
  */
 static void udc_disable(struct dwc2_udc *dev)
 {
 	debug_cond(DEBUG_SETUP != 0, "%s: %p\n", __func__, dev);
+	if (dev->enabled && dev->pullup_on)
+		dwc2_udc_quiesce(dev);
+	dev->enabled = false;
+	dev->pullup_on = false;
 
-	udc_set_address(dev, 0);
+	/* Stopping is not a SET_ADDRESS request: do not queue a status ZLP. */
+	clrbits_le32(&reg->device_regs.dcfg, DCFG_DEVADDR_MASK);
 
 	dev->ep0state = WAIT_FOR_SETUP;
 	dev->gadget.speed = USB_SPEED_UNKNOWN;
@@ -224,24 +254,57 @@ static void udc_reinit(struct dwc2_udc *dev)
  */
 static int udc_enable(struct dwc2_udc *dev)
 {
+	int ret;
+
 	debug_cond(DEBUG_SETUP != 0, "%s: %p\n", __func__, dev);
 
 	otg_phy_init(dev);
-	reconfig_usbd(dev);
+	ret = reconfig_usbd(dev, false);
+	if (ret) {
+		dwc2_udc_quiesce(dev);
+		otg_phy_off(dev);
+		return ret;
+	}
 
 	debug_cond(DEBUG_SETUP != 0,
 		   "DWC2 USB 2.0 OTG Controller Core Initialized : 0x%x\n",
 		    readl(&reg->global_regs.gintmsk));
 
 	dev->gadget.speed = USB_SPEED_UNKNOWN;
+	dwc2_udc_pre_setup();
+	dev->enabled = true;
+	/* bind() may already have requested pullup, before the core was ready. */
+	if (dev->pullup_on)
+		clrbits_le32(&reg->device_regs.dctl, DCTL_SFTDISCON);
 
 	return 0;
 }
 
 static int dwc2_gadget_pullup(struct usb_gadget *g, int is_on)
 {
-	clrsetbits_le32(&reg->device_regs.dctl, DCTL_SFTDISCON,
-			is_on ? 0 : DCTL_SFTDISCON);
+	struct dwc2_udc *dev = container_of(g, struct dwc2_udc, gadget);
+	int ret;
+
+	if (!is_on) {
+		if (dev->enabled && dev->pullup_on)
+			dwc2_udc_quiesce(dev);
+		dev->pullup_on = false;
+		return 0;
+	}
+	if (dev->pullup_on)
+		return 0;
+	/* Both legacy and DM registration bind the function before UDC start. */
+	if (dev->enabled) {
+		ret = reconfig_usbd(dev, false);
+		if (ret) {
+			dwc2_udc_quiesce(dev);
+			return ret;
+		}
+		dev->gadget.speed = USB_SPEED_UNKNOWN;
+		dwc2_udc_pre_setup();
+		clrbits_le32(&reg->device_regs.dctl, DCTL_SFTDISCON);
+	}
+	dev->pullup_on = true;
 
 	return 0;
 }
@@ -282,6 +345,7 @@ int usb_gadget_register_driver(struct usb_gadget_driver *driver)
 			   "%s: bind to driver --> error %d\n",
 			    dev->gadget.name, retval);
 		dev->driver = 0;
+		dev->pullup_on = false;
 		return retval;
 	}
 
@@ -289,7 +353,13 @@ int usb_gadget_register_driver(struct usb_gadget_driver *driver)
 
 	debug_cond(DEBUG_SETUP != 0,
 		   "Registered gadget driver %s\n", dev->gadget.name);
-	udc_enable(dev);
+	retval = udc_enable(dev);
+	if (retval) {
+		driver->unbind(&dev->gadget);
+		dev->driver = NULL;
+		disable_irq(IRQ_OTG);
+		return retval;
+	}
 
 	return 0;
 }
@@ -307,6 +377,9 @@ int usb_gadget_unregister_driver(struct usb_gadget_driver *driver)
 	if (!driver || driver != dev->driver)
 		return -EINVAL;
 
+	/* Disconnect and drain DMA before stop_activity() invokes callbacks. */
+	dwc2_gadget_pullup(&dev->gadget, 0);
+	disable_irq(IRQ_OTG);
 	spin_lock_irqsave(&dev->lock, flags);
 	dev->driver = 0;
 	stop_activity(dev, driver);
@@ -325,6 +398,7 @@ static int dwc2_gadget_start(struct usb_gadget *g,
 			     struct usb_gadget_driver *driver)
 {
 	struct dwc2_udc *dev = the_controller;
+	int ret;
 
 	debug_cond(DEBUG_SETUP != 0, "%s: %s\n", __func__, "no name");
 
@@ -343,7 +417,10 @@ static int dwc2_gadget_start(struct usb_gadget *g,
 
 	debug_cond(DEBUG_SETUP != 0,
 		   "Registered gadget driver %s\n", dev->gadget.name);
-	return udc_enable(dev);
+	ret = udc_enable(dev);
+	if (ret)
+		dev->driver = NULL;
+	return ret;
 }
 
 static int dwc2_gadget_stop(struct usb_gadget *g)
@@ -356,6 +433,7 @@ static int dwc2_gadget_stop(struct usb_gadget *g)
 	if (!dev->driver)
 		return -EINVAL;
 
+	dwc2_gadget_pullup(g, 0);
 	dev->driver = 0;
 	stop_activity(dev, dev->driver);
 
@@ -461,16 +539,23 @@ static void stop_activity(struct dwc2_udc *dev,
 	udc_reinit(dev);
 }
 
-static void reconfig_usbd(struct dwc2_udc *dev)
+static int reconfig_usbd(struct dwc2_udc *dev, bool usb_reset)
 {
 	/* 2. Soft-reset OTG Core and then unreset again. */
-	int i;
+	int i, ret;
 	u32 dflt_gusbcfg;
-	u32 rx_fifo_sz, tx_fifo_sz, np_tx_fifo_sz;
+	u32 rx_fifo_sz, tx_fifo_sz, np_tx_fifo_sz, tx_fifo_start;
 	u32 max_hw_ep;
 	int pdata_hw_ep;
 
-	dwc2_core_reset(reg);
+	/* A host bus reset must not restart the PHY's connection/chirp sequence. */
+	if (!usb_reset) {
+		setbits_le32(&reg->device_regs.dctl, DCTL_SFTDISCON);
+		ret = dwc2_core_reset(reg);
+		setbits_le32(&reg->device_regs.dctl, DCTL_SFTDISCON);
+		if (ret)
+			return ret;
+	}
 
 	debug("Resetting OTG controller\n");
 
@@ -493,15 +578,16 @@ static void reconfig_usbd(struct dwc2_udc *dev)
 	if (dev->pdata->usb_gusbcfg)
 		dflt_gusbcfg = dev->pdata->usb_gusbcfg;
 
-	writel(dflt_gusbcfg, &reg->global_regs.gusbcfg);
+	if (!usb_reset) {
+		writel(dflt_gusbcfg, &reg->global_regs.gusbcfg);
 
-	/* 3. Put the OTG device core in the disconnected state.*/
-	setbits_le32(&reg->device_regs.dctl, DCTL_SFTDISCON);
+		/* 3. Put the OTG device core in the disconnected state. */
+		setbits_le32(&reg->device_regs.dctl, DCTL_SFTDISCON);
 
-	udelay(20);
+		udelay(20);
 
-	/* 4. Make the OTG device core exit from the disconnected state.*/
-	clrbits_le32(&reg->device_regs.dctl, DCTL_SFTDISCON);
+		/* Stay disconnected until FIFO/EP0 setup and binding are complete. */
+	}
 
 	/* 5. Configure OTG Core to initial settings of device mode.*/
 	/* [][1: full speed(30Mhz) 0:high speed]*/
@@ -513,13 +599,27 @@ static void reconfig_usbd(struct dwc2_udc *dev)
 	/* 6. Unmask the core interrupts*/
 	writel(GINTMSK_INIT, &reg->global_regs.gintmsk);
 
-	/* 7. Set NAK bit of EP0, EP1, EP2*/
-	writel(DXEPCTL_EPDIS | DXEPCTL_SNAK, &reg->device_regs.out_endp[EP0_CON].doepctl);
-	writel(DXEPCTL_EPDIS | DXEPCTL_SNAK, &reg->device_regs.in_endp[EP0_CON].diepctl);
+	/* EP0 has no function enable() callback. Initialize it explicitly after
+	 * both core and bus reset, without carrying an endpoint-disable command
+	 * into the later EPENA write. IN remains idle until a reply is queued.
+	 */
+	writel(DXEPCTL_USBACTEP | DXEPCTL_SNAK,
+	       &reg->device_regs.out_endp[EP0_CON].doepctl);
+	writel(DXEPCTL_USBACTEP | DXEPCTL_SNAK,
+	       &reg->device_regs.in_endp[EP0_CON].diepctl);
 
 	for (i = 1; i < DWC2_MAX_ENDPOINTS; i++) {
-		writel(DXEPCTL_EPDIS | DXEPCTL_SNAK, &reg->device_regs.out_endp[i].doepctl);
-		writel(DXEPCTL_EPDIS | DXEPCTL_SNAK, &reg->device_regs.in_endp[i].diepctl);
+		/* Core/bus reset already stopped these endpoints. EPDIS is a
+		 * command for an enabled endpoint, not an idle initialization
+		 * value to retain through function activation and DMA queueing.
+		 */
+		writel(DXEPCTL_SNAK, &reg->device_regs.out_endp[i].doepctl);
+		writel(DXEPCTL_SNAK, &reg->device_regs.in_endp[i].diepctl);
+	}
+	/* The bus-reset path did not reset the core: discard old endpoint IRQs. */
+	for (i = 0; i < DWC2_MAX_ENDPOINTS; i++) {
+		writel(~0U, &reg->device_regs.out_endp[i].doepint);
+		writel(~0U, &reg->device_regs.in_endp[i].diepint);
 	}
 
 	/* 8. Unmask EPO interrupts*/
@@ -560,29 +660,44 @@ static void reconfig_usbd(struct dwc2_udc *dev)
 		pr_warn("Got %d hw endpoint but %d tx-fifo-size in array !!\n",
 			max_hw_ep, pdata_hw_ep);
 
+	tx_fifo_start = rx_fifo_sz + np_tx_fifo_sz;
 	for (i = 0; i < max_hw_ep; i++) {
 		if (pdata_hw_ep)
 			tx_fifo_sz = dev->pdata->tx_fifo_sz_array[i];
 
 		writel(FIELD_PREP(FIFOSIZE_DEPTH_MASK, tx_fifo_sz) |
-		       FIELD_PREP(FIFOSIZE_STARTADDR_MASK,
-				  rx_fifo_sz + np_tx_fifo_sz + tx_fifo_sz * i),
+		       FIELD_PREP(FIFOSIZE_STARTADDR_MASK, tx_fifo_start),
 		       &reg->global_regs.dptxfsizn[i]);
+		tx_fifo_start += tx_fifo_sz;
 	}
 	/* Flush the RX FIFO */
-	dwc2_flush_rx_fifo(reg);
+	ret = dwc2_flush_rx_fifo(reg);
+	if (ret)
+		return ret;
 
 	/* Flush all the Tx FIFO's */
-	dwc2_flush_tx_fifo(reg, GRSTCTL_TXFNUM_ALL);
+	ret = dwc2_flush_tx_fifo(reg, GRSTCTL_TXFNUM_ALL);
+	if (ret)
+		return ret;
 
 	/* 13. Clear NAK bit of EP0, EP1, EP2*/
 	/* For Slave mode*/
 	/* EP0: Control OUT */
-	writel(DXEPCTL_EPDIS | DXEPCTL_CNAK,
+	writel(DXEPCTL_USBACTEP | DXEPCTL_CNAK,
 	       &reg->device_regs.out_endp[EP0_CON].doepctl);
+	/* Per-endpoint CNAK does not release a global NAK. Match the DWC2
+	 * device initialization sequence without disturbing soft disconnect.
+	 */
+	clrsetbits_le32(&reg->device_regs.dctl,
+			DCTL_SGNPINNAK | DCTL_SGOUTNAK,
+			DCTL_CGNPINNAK | DCTL_CGOUTNAK);
 
 	/* 14. Initialize OTG Link Core.*/
 	writel(GAHBCFG_INIT, &reg->global_regs.gahbcfg);
+	if (!usb_reset)
+		/* Match Linux DWC2's minimum bus-visible disconnect interval. */
+		mdelay(3);
+	return 0;
 }
 
 static void set_max_pktsize(struct dwc2_udc *dev, enum usb_device_speed speed)
@@ -907,6 +1022,12 @@ int dwc2_udc_probe(struct dwc2_plat_otg_data *pdata)
 	struct dwc2_udc *dev = &memory;
 	int retval = 0;
 	int i;
+
+	/* Function switching reuses this controller; do not recreate endpoints
+	 * or overwrite the gadget's registration state on a second probe.
+	 */
+	if (the_controller && usb_ctrl)
+		return (uintptr_t)reg == pdata->regs_otg ? 0 : -EBUSY;
 
 	debug("%s: %p\n", __func__, pdata);
 

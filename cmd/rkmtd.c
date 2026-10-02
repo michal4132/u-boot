@@ -184,6 +184,8 @@ static int do_rkmtd(struct cmd_tbl *cmdtp, int flag, int argc,
 
 	argc--;
 	argv++;
+	if (!argc)
+		return CMD_RET_USAGE;
 
 	c = find_cmd_tbl(argv[0], cmd_rkmtd_sub, ARRAY_SIZE(cmd_rkmtd_sub));
 

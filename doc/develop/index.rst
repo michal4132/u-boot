@@ -50,6 +50,7 @@ Implementation
    logging
    makefiles
    menus
+   mtd-slc
    pmbus
    printf
    smbios

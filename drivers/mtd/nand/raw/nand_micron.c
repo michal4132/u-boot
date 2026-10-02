@@ -38,6 +38,27 @@ struct nand_onfi_vendor_micron {
 	u8 param_revision;
 } __packed;
 
+/*
+ * MT29F32G08CBEDB lower pages: Rockchip's exact-ID entry selects LSB type 3.
+ * Only group zero is known here; do not invent upper-page pair associations.
+ */
+static int micron_mt29f32g08cbedb_lower_page(struct mtd_info *mtd,
+					  const struct mtd_pairing_info *info)
+{
+	if (info->pair < 0 || info->pair >= 128 || info->group < 0 || info->group > 1)
+		return -EINVAL;
+	if (info->group)
+		return -EOPNOTSUPP;
+	if (info->pair < 6)
+		return info->pair;
+	return 2 * info->pair - (info->pair & 1 ? 5 : 4);
+}
+
+static const struct mtd_pairing_scheme micron_mt29f32g08cbedb_pairing = {
+	.ngroups = 2,
+	.get_wunit = micron_mt29f32g08cbedb_lower_page,
+};
+
 static int micron_nand_setup_read_retry(struct mtd_info *mtd, int retry_mode)
 {
 	struct nand_chip *chip = mtd_to_nand(mtd);
@@ -70,6 +91,7 @@ static int micron_nand_onfi_init(struct nand_chip *chip)
 static int micron_nand_init(struct nand_chip *chip)
 {
 	struct mtd_info *mtd = nand_to_mtd(chip);
+	static const u8 id[] = { 0x2c, 0x44, 0x44, 0x4b, 0xa9, 0x00 };
 	int ret;
 
 	ret = micron_nand_onfi_init(chip);
@@ -78,6 +100,11 @@ static int micron_nand_init(struct nand_chip *chip)
 
 	if (mtd->writesize == 2048)
 		chip->bbt_options |= NAND_BBT_SCAN2NDPAGE;
+
+	if (!memcmp(chip->id.data, id, sizeof(id)) && chip->bits_per_cell == 2 &&
+	    mtd->writesize == 8192 && mtd->oobsize == 744 &&
+	    mtd->erasesize == 0x200000 && chip->chipsize == 0x100000000ULL)
+		mtd->pairing = &micron_mt29f32g08cbedb_pairing;
 
 	return 0;
 }

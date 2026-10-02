@@ -347,6 +347,7 @@ static int state_dfu_idle(struct f_dfu *f_dfu,
 		}
 		break;
 	case USB_REQ_DFU_ABORT:
+		dfu_transaction_cleanup(dfu_get_entity(f_dfu->altsetting));
 		/* no zlp? */
 		value = RET_ZLP;
 		break;
@@ -444,6 +445,7 @@ static int state_dfu_dnload_idle(struct f_dfu *f_dfu,
 		}
 		break;
 	case USB_REQ_DFU_ABORT:
+		dfu_transaction_cleanup(dfu_get_entity(f_dfu->altsetting));
 		f_dfu->dfu_state = DFU_STATE_dfuIDLE;
 		value = RET_ZLP;
 		break;
@@ -537,6 +539,7 @@ static int state_dfu_upload_idle(struct f_dfu *f_dfu,
 		}
 		break;
 	case USB_REQ_DFU_ABORT:
+		dfu_transaction_cleanup(dfu_get_entity(f_dfu->altsetting));
 		f_dfu->dfu_state = DFU_STATE_dfuIDLE;
 		/* no zlp? */
 		value = RET_ZLP;

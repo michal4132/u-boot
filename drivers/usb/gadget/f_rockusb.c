@@ -12,6 +12,7 @@
 #include <malloc.h>
 #include <memalign.h>
 #include <part.h>
+#include <rockusb_mtd.h>
 #include <linux/usb/ch9.h>
 #include <linux/usb/gadget.h>
 #include <linux/usb/composite.h>
@@ -99,8 +100,24 @@ static struct usb_gadget_strings *rkusb_strings[] = {
 };
 
 static struct f_rockusb *rockusb_func;
+/* Kept outside the USB function: unbind clears/frees its transfer state. */
+static bool rockusb_mtd_mode;
+static int rockusb_mtd_status;
+static u64 rockusb_mtd_bytes;
+static u64 rockusb_mtd_received;
 static void rx_handler_command(struct usb_ep *ep, struct usb_request *req);
 static int rockusb_tx_write_csw(u32 tag, int residue, u8 status, int size);
+
+static void rockusb_mtd_fail(int error)
+{
+	if (error && rockusb_mtd_mode && rockusb_mtd_status == -EINPROGRESS)
+		rockusb_mtd_status = error;
+}
+
+int rockusb_mtd_result(void)
+{
+	return rockusb_mtd_status;
+}
 
 struct f_rockusb *get_rkusb(void)
 {
@@ -143,6 +160,7 @@ static void rockusb_complete(struct usb_ep *ep, struct usb_request *req)
 
 	if (!status)
 		return;
+	rockusb_mtd_fail(status);
 	debug("status: %d ep '%s' trans: %d\n", status, ep->name, req->actual);
 }
 
@@ -201,6 +219,7 @@ static void rockusb_disable(struct usb_function *f)
 {
 	struct f_rockusb *f_rkusb = func_to_rockusb(f);
 
+	rockusb_mtd_fail(-ECONNRESET);
 	usb_ep_disable(f_rkusb->out_ep);
 	usb_ep_disable(f_rkusb->in_ep);
 
@@ -315,12 +334,82 @@ static int rockusb_add(struct usb_configuration *c)
 	return status;
 }
 
-void rockusb_dev_init(char *dev_type, int dev_index)
+void rockusb_dev_cleanup(void)
+{
+	if (IS_ENABLED(CONFIG_USB_FUNCTION_ROCKUSB_MTD))
+		rockusb_mtd_close();
+}
+
+int rockusb_dev_init(char *dev_type, int dev_index)
 {
 	struct f_rockusb *f_rkusb = get_rkusb();
 
+	rockusb_dev_cleanup();
+	rockusb_mtd_mode = false;
+	rockusb_mtd_status = 0;
+	rockusb_mtd_bytes = 0;
+	rockusb_mtd_received = 0;
+	if (!f_rkusb)
+		return -ENOMEM;
 	f_rkusb->dev_type = dev_type;
 	f_rkusb->dev_index = dev_index;
+	f_rkusb->desc = NULL;
+	return 0;
+}
+
+int rockusb_mtd_dev_init(const char *name, u64 image_bytes)
+{
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_USB_FUNCTION_ROCKUSB_MTD))
+		return -ENOSYS;
+	ret = rockusb_dev_init("mtd", 0);
+	if (ret)
+		return ret;
+	ret = rockusb_mtd_open(name, image_bytes);
+	if (ret)
+		return ret;
+	rockusb_mtd_mode = true;
+	rockusb_mtd_status = -EINPROGRESS;
+	rockusb_mtd_bytes = image_bytes;
+	return 0;
+}
+
+static unsigned int rockusb_sector_size(struct f_rockusb *f_rkusb)
+{
+	return rockusb_mtd_mode ? 512 : f_rkusb->desc->blksz;
+}
+
+static ulong rockusb_write(struct f_rockusb *f_rkusb, unsigned int count,
+			   const void *buf)
+{
+	int ret;
+
+	if (IS_ENABLED(CONFIG_USB_FUNCTION_ROCKUSB_MTD) && rockusb_mtd_mode) {
+		if (rockusb_mtd_status != -EINPROGRESS)
+			return 0;
+		ret = rockusb_mtd_write((u64)f_rkusb->lba * 512, buf, (size_t)count * 512);
+		if (ret) {
+			rockusb_mtd_fail(ret);
+			return 0;
+		}
+		rockusb_mtd_received += (u64)count * 512;
+		return count;
+	}
+	return blk_dwrite(f_rkusb->desc, f_rkusb->lba, count, buf);
+}
+
+static void rockusb_mtd_final_csw(struct usb_ep *ep, struct usb_request *req)
+{
+	if (req->status || req->actual != USB_BULK_CS_WRAP_LEN ||
+	    rockusb_mtd_status != -EINPROGRESS ||
+	    rockusb_mtd_received != rockusb_mtd_bytes ||
+	    !IS_ENABLED(CONFIG_USB_FUNCTION_ROCKUSB_MTD) || !rockusb_mtd_done()) {
+		rockusb_mtd_fail(req->status ? req->status : -EIO);
+		return;
+	}
+	rockusb_mtd_status = 0;
+	g_dnl_trigger_detach();
 }
 
 DECLARE_GADGET_BIND_CALLBACK(usb_dnl_rockusb, rockusb_add);
@@ -335,9 +424,11 @@ static int rockusb_tx_write(const char *buffer, unsigned int buffer_size)
 	debug("Transferring 0x%x bytes\n", buffer_size);
 	usb_ep_dequeue(rockusb_func->in_ep, in_req);
 	ret = usb_ep_queue(rockusb_func->in_ep, in_req, 0);
-	if (ret)
+	if (ret) {
 		printf("Error %d on queue\n", ret);
-	return 0;
+		rockusb_mtd_fail(ret);
+	}
+	return ret;
 }
 
 static int rockusb_tx_write_str(const char *buffer)
@@ -496,6 +587,7 @@ static void rx_handler_dl_image(struct usb_ep *ep, struct usb_request *req)
 	transfer_size = f_rkusb->dl_size - f_rkusb->dl_bytes;
 
 	if (req->status != 0) {
+		rockusb_mtd_fail(req->status);
 		printf("Bad status: %d\n", req->status);
 		rockusb_tx_write_csw(f_rkusb->tag, 0, CSW_FAIL,
 				     USB_BULK_CS_WRAP_LEN);
@@ -504,16 +596,26 @@ static void rx_handler_dl_image(struct usb_ep *ep, struct usb_request *req)
 
 	if (buffer_size < transfer_size)
 		transfer_size = buffer_size;
+	if (!transfer_size || transfer_size % rockusb_sector_size(f_rkusb) ||
+	    (rockusb_mtd_mode && buffer_size > EP_BUFFER_SIZE) ||
+	    buffer_size > f_rkusb->dl_size - f_rkusb->dl_bytes) {
+		rockusb_mtd_fail(-EINVAL);
+		req->complete = rx_handler_command;
+		req->length = EP_BUFFER_SIZE;
+		rockusb_tx_write_csw(f_rkusb->tag, 0, CSW_FAIL, USB_BULK_CS_WRAP_LEN);
+		return;
+	}
 
 	memcpy((void *)f_rkusb->buf, buffer, transfer_size);
 	f_rkusb->dl_bytes += transfer_size;
-	int blks = 0, blkcnt = transfer_size  / f_rkusb->desc->blksz;
+	int blks = 0, blkcnt = transfer_size / rockusb_sector_size(f_rkusb);
 
 	debug("dl %x bytes, %x blks, write lba %x, dl_size:%x, dl_bytes:%x, ",
 	      transfer_size, blkcnt, f_rkusb->lba, f_rkusb->dl_size,
 	      f_rkusb->dl_bytes);
-	blks = blk_dwrite(f_rkusb->desc, f_rkusb->lba, blkcnt, f_rkusb->buf);
+	blks = rockusb_write(f_rkusb, blkcnt, f_rkusb->buf);
 	if (blks != blkcnt) {
+		rockusb_mtd_fail(-EIO);
 		printf("failed writing to device %s: %d\n", f_rkusb->dev_type,
 		       f_rkusb->dev_index);
 		rockusb_tx_write_csw(f_rkusb->tag, 0, CSW_FAIL,
@@ -529,8 +631,13 @@ static void rx_handler_dl_image(struct usb_ep *ep, struct usb_request *req)
 		f_rkusb->buf = f_rkusb->buf_head;
 		debug("transfer 0x%x bytes done\n", f_rkusb->dl_size);
 		f_rkusb->dl_size = 0;
+		if (rockusb_mtd_mode && rockusb_mtd_received == rockusb_mtd_bytes)
+			f_rkusb->in_req->complete = rockusb_mtd_final_csw;
 		rockusb_tx_write_csw(f_rkusb->tag, 0, CSW_GOOD,
 				     USB_BULK_CS_WRAP_LEN);
+		/* No further OUT request can replace the final CSW callback. */
+		if (rockusb_mtd_mode && rockusb_mtd_received == rockusb_mtd_bytes)
+			return;
 	} else {
 		req->length = rx_bytes_expected(ep);
 		if (f_rkusb->buf == f_rkusb->buf_head)
@@ -538,12 +645,12 @@ static void rx_handler_dl_image(struct usb_ep *ep, struct usb_request *req)
 		else
 			f_rkusb->buf = f_rkusb->buf_head;
 
-		debug("remain %x bytes, %lx sectors\n", req->length,
-		      req->length / f_rkusb->desc->blksz);
+		debug("remain %x bytes, %x sectors\n", req->length,
+		      req->length / rockusb_sector_size(f_rkusb));
 	}
 
 	req->actual = 0;
-	usb_ep_queue(ep, req, 0);
+	rockusb_mtd_fail(usb_ep_queue(ep, req, 0));
 }
 
 static void cb_test_unit_ready(struct usb_ep *ep, struct usb_request *req)
@@ -669,7 +776,21 @@ static void cb_write_lba(struct usb_ep *ep, struct usb_request *req)
 	sector_count = (int)get_unaligned_be16(&cbw->CDB[7]);
 	f_rkusb->tag = cbw->tag;
 
-	if (!f_rkusb->desc) {
+	if (rockusb_mtd_mode) {
+		u64 offset = (u64)get_unaligned_be32(&cbw->CDB[2]) * 512;
+
+		if (rockusb_mtd_status != -EINPROGRESS || !sector_count ||
+		    offset != rockusb_mtd_received || offset >= rockusb_mtd_bytes ||
+		    (u64)sector_count * 512 > rockusb_mtd_bytes - offset ||
+		    cbw->flags != CBW_DIRECTION_OUT || cbw->length < 10 ||
+		    le32_to_cpu(cbw->data_transfer_length) != (u32)sector_count * 512) {
+			rockusb_mtd_fail(-EINVAL);
+			rockusb_tx_write_csw(cbw->tag, 0, CSW_FAIL, USB_BULK_CS_WRAP_LEN);
+			return;
+		}
+	}
+
+	if (!rockusb_mtd_mode && !f_rkusb->desc) {
 		char *type = f_rkusb->dev_type;
 		int index = f_rkusb->dev_index;
 
@@ -684,7 +805,7 @@ static void cb_write_lba(struct usb_ep *ep, struct usb_request *req)
 	}
 
 	f_rkusb->lba = get_unaligned_be32(&cbw->CDB[2]);
-	f_rkusb->dl_size = sector_count * f_rkusb->desc->blksz;
+	f_rkusb->dl_size = sector_count * rockusb_sector_size(f_rkusb);
 	f_rkusb->dl_bytes = 0;
 
 	debug("require write %x bytes, %x sectors to lba %x\n",
@@ -897,10 +1018,26 @@ static void rx_handler_command(struct usb_ep *ep, struct usb_request *req)
 	char *cmdbuf = req->buf;
 	int i;
 
-	if (req->status || req->length == 0)
+	if (req->status || req->length == 0) {
+		rockusb_mtd_fail(req->status ? req->status : -EIO);
 		return;
+	}
+	if (rockusb_mtd_mode && req->actual != USB_BULK_CB_WRAP_LEN) {
+		rockusb_mtd_fail(-EINVAL);
+		return;
+	}
 
 	memcpy((char *)cbw, req->buf, USB_BULK_CB_WRAP_LEN);
+	if (rockusb_mtd_mode &&
+	    (le32_to_cpu(cbw->signature) != USB_BULK_CB_SIG ||
+	     (cbw->CDB[0] != K_FW_TEST_UNIT_READY &&
+	      cbw->CDB[0] != K_FW_READ_FLASH_ID &&
+	      cbw->CDB[0] != K_FW_GET_CHIP_VER &&
+	      cbw->CDB[0] != K_FW_LBA_WRITE_10))) {
+		rockusb_mtd_fail(-EOPNOTSUPP);
+		rockusb_tx_write_csw(cbw->tag, 0, CSW_FAIL, USB_BULK_CS_WRAP_LEN);
+		return;
+	}
 #ifdef DEBUG
 	printcbw(req->buf);
 #endif
@@ -929,5 +1066,5 @@ static void rx_handler_command(struct usb_ep *ep, struct usb_request *req)
 
 	*cmdbuf = '\0';
 	req->actual = 0;
-	usb_ep_queue(ep, req, 0);
+	rockusb_mtd_fail(usb_ep_queue(ep, req, 0));
 }

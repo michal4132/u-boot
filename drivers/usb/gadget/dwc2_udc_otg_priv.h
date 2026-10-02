@@ -81,6 +81,8 @@ struct dwc2_udc {
 	struct dwc2_ep ep[DWC2_MAX_ENDPOINTS];
 
 	unsigned char usb_address;
+	bool enabled;
+	bool pullup_on;
 
 	unsigned req_pending:1, req_std:1;
 };

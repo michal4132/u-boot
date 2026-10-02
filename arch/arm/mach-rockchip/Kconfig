@@ -62,6 +62,19 @@ config ROCKCHIP_RK3066
 	  Peripherals include Fast Ethernet, USB2 host and OTG, SDIO, I2S,
 	  UART, SPI, I2C and PWMs.
 
+config ROCKCHIP_RK3026
+	bool "Support Rockchip RK3026"
+	select CPU_V7A
+	select SUPPORT_SPL
+	select SPL
+	select SPL_SYS_NO_VECTOR_TABLE
+	imply ROCKCHIP_COMMON_BOARD
+	help
+	  The Rockchip RK3026 is a dual Cortex-A9 SoC. The Power SD board
+	  supports native NAND and USB DDR SPL variants which return to
+	  BootROM to load U-Boot. Both board configurations build SPL and
+	  full U-Boot; no separate probe or vendor-loader profile is needed.
+
 config ROCKCHIP_RK3128
 	bool "Support Rockchip RK3128"
 	select CPU_V7A
@@ -602,7 +615,7 @@ config ROCKCHIP_USB_UART
 config SPL_ROCKCHIP_BACK_TO_BROM
 	bool "SPL returns to bootrom"
 	default y if ROCKCHIP_RK3036
-	select ROCKCHIP_BROM_HELPER
+	select ROCKCHIP_BROM_HELPER if !ROCKCHIP_RK3026
 	select SPL_BOOTROM_SUPPORT
 	depends on SPL
 	help
@@ -780,6 +793,7 @@ config NR_DRAM_BANKS
 	default 10 if ROCKCHIP_EXTERNAL_TPL
 
 source "arch/arm/mach-rockchip/px30/Kconfig"
+source "arch/arm/mach-rockchip/rk3026/Kconfig"
 source "arch/arm/mach-rockchip/rk3036/Kconfig"
 source "arch/arm/mach-rockchip/rk3066/Kconfig"
 source "arch/arm/mach-rockchip/rk3128/Kconfig"

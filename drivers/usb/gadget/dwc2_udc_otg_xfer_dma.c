@@ -52,7 +52,9 @@ static void dwc2_udc_pre_setup(void)
 	writel(phys_to_bus((unsigned long)usb_ctrl_dma_addr),
 	       &reg->device_regs.out_endp[EP0_CON].doepdma);
 
-	setbits_le32(&reg->device_regs.out_endp[EP0_CON].doepctl, DXEPCTL_EPENA);
+	clrsetbits_le32(&reg->device_regs.out_endp[EP0_CON].doepctl,
+			DXEPCTL_EPDIS | DXEPCTL_SNAK,
+			DXEPCTL_EPENA | DXEPCTL_CNAK);
 
 	debug_cond(DEBUG_EP0 != 0, "%s:EP0 ZLP DIEPCTL0 = 0x%x\n",
 		__func__, readl(&reg->device_regs.in_endp[EP0_CON].diepctl));
@@ -255,7 +257,7 @@ static void complete_tx(struct dwc2_udc *dev, u8 ep_num)
 	u32 ep_tsr = 0, xfer_size = 0, is_short = 0;
 	u32 last;
 
-	if (dev->ep0state == WAIT_FOR_NULL_COMPLETE) {
+	if (ep_num == EP0_CON && dev->ep0state == WAIT_FOR_NULL_COMPLETE) {
 		dev->ep0state = WAIT_FOR_OUT_COMPLETE;
 		dwc2_ep0_complete_out();
 		return;
@@ -403,7 +405,6 @@ static void process_ep_out_intr(struct dwc2_udc *dev)
 	u32 ep_intr, ep_intr_status;
 	u8 ep_num = 0;
 	u32 ep_tsr = 0, xfer_size = 0;
-	u32 epsiz_reg = reg->device_regs.out_endp[ep_num].doeptsiz;
 	u32 req_size = sizeof(struct usb_ctrlrequest);
 
 	ep_intr = readl(&reg->device_regs.daint);
@@ -424,8 +425,11 @@ static void process_ep_out_intr(struct dwc2_udc *dev)
 			writel(ep_intr_status, &reg->device_regs.out_endp[ep_num].doepint);
 
 			if (ep_num == 0) {
-				if (ep_intr_status & DOEPMSK_XFERCOMPLMSK) {
-					ep_tsr = readl(&epsiz_reg);
+				/* SETUP starts a new request, even during an old status stage. */
+				if (ep_intr_status & DOEPMSK_SETUPMSK) {
+					dwc2_handle_ep0(dev);
+				} else if (ep_intr_status & DOEPMSK_XFERCOMPLMSK) {
+					ep_tsr = readl(&reg->device_regs.out_endp[0].doeptsiz);
 					xfer_size = ep_tsr & DOEPTSIZ0_XFERSIZE_MASK;
 
 					if (xfer_size == req_size &&
@@ -439,12 +443,6 @@ static void process_ep_out_intr(struct dwc2_udc *dev)
 						dwc2_udc_pre_setup();
 					}
 				}
-
-				if (ep_intr_status & DOEPMSK_SETUPMSK) {
-					debug_cond(DEBUG_OUT_EP != 0,
-						   "SETUP packet arrived\n");
-					dwc2_handle_ep0(dev);
-				}
 			} else {
 				if (ep_intr_status & DOEPMSK_XFERCOMPLMSK)
 					complete_rx(dev, ep_num);
@@ -453,6 +451,20 @@ static void process_ep_out_intr(struct dwc2_udc *dev)
 		ep_num++;
 		ep_intr >>= 1;
 	}
+}
+
+static void dwc2_udc_usb_reset(struct dwc2_udc *dev)
+{
+	/* Every host reset ends the old configuration, even before SET_CONFIG. */
+	stop_activity(dev, dev->driver);
+	if (reconfig_usbd(dev, true)) {
+		/* No further endpoint processing with a partly configured core. */
+		dwc2_udc_quiesce(dev);
+		return;
+	}
+	dev->usb_address = 0;
+	dev->ep0state = WAIT_FOR_SETUP;
+	dwc2_udc_pre_setup();
 }
 
 /*
@@ -479,6 +491,18 @@ static int dwc2_udc_irq(int irq, void *_dev)
 	if (!intr_status) {
 		spin_unlock_irqrestore(&dev->lock, flags);
 		return IRQ_HANDLED;
+	}
+
+	/* Reset first if ENUMDONE was latched in the same interrupt snapshot. */
+	if (intr_status & GINTSTS_USBRST) {
+		usb_status = readl(&reg->global_regs.gotgctl);
+		writel(GINTSTS_USBRST, &reg->global_regs.gintsts);
+		if (usb_status & (GOTGCTL_ASESVLD | GOTGCTL_BSESVLD))
+			dwc2_udc_usb_reset(dev);
+		if (!dev->pullup_on) {
+			spin_unlock_irqrestore(&dev->lock, flags);
+			return IRQ_HANDLED;
+		}
 	}
 
 	if (intr_status & GINTSTS_ENUMDONE) {
@@ -547,31 +571,6 @@ static int dwc2_udc_irq(int irq, void *_dev)
 		}
 	}
 
-	if (intr_status & GINTSTS_USBRST) {
-		usb_status = readl(&reg->global_regs.gotgctl);
-		debug_cond(DEBUG_ISR,
-			"\tReset interrupt - (GOTGCTL):0x%x\n", usb_status);
-		writel(GINTSTS_USBRST, &reg->global_regs.gintsts);
-
-		if (usb_status & (GOTGCTL_ASESVLD | GOTGCTL_BSESVLD)) {
-			if (reset_available) {
-				debug_cond(DEBUG_ISR,
-					"\t\tOTG core got reset (%d)!!\n",
-					reset_available);
-				reconfig_usbd(dev);
-				dev->ep0state = WAIT_FOR_SETUP;
-				reset_available = 0;
-				dwc2_udc_pre_setup();
-			} else
-				reset_available = 1;
-
-		} else {
-			reset_available = 1;
-			debug_cond(DEBUG_ISR,
-				   "\t\tRESET handling skipped\n");
-		}
-	}
-
 	if (intr_status & GINTSTS_IEPINT)
 		process_ep_in_intr(dev);
 
@@ -614,8 +613,8 @@ static int dwc2_queue(struct usb_ep *_ep, struct usb_request *_req,
 
 	ep_num = ep_index(ep);
 	dev = ep->dev;
-	if (unlikely(!dev->driver || dev->gadget.speed == USB_SPEED_UNKNOWN)) {
-
+	if (unlikely(!dev->enabled || !dev->pullup_on || !dev->driver ||
+		     dev->gadget.speed == USB_SPEED_UNKNOWN)) {
 		debug("%s: bogus device state %p\n", __func__, dev->driver);
 		return -ESHUTDOWN;
 	}
@@ -746,7 +745,8 @@ static int dwc2_fifo_read(struct dwc2_ep *ep, void *cp, int max)
  */
 static void udc_set_address(struct dwc2_udc *dev, unsigned char address)
 {
-	setbits_le32(&reg->device_regs.dcfg, FIELD_PREP(DCFG_DEVADDR_MASK, address));
+	clrsetbits_le32(&reg->device_regs.dcfg, DCFG_DEVADDR_MASK,
+			FIELD_PREP(DCFG_DEVADDR_MASK, address));
 
 	dwc2_udc_ep0_zlp(dev);
 
@@ -1348,9 +1348,6 @@ static void dwc2_ep0_setup(struct dwc2_udc *dev)
 				   "%s: USB_REQ_SET_CONFIGURATION (%d)\n",
 				   __func__, usb_ctrl->wValue);
 
-			if (usb_ctrl->bRequestType == USB_RECIP_DEVICE)
-				reset_available = 1;
-
 			break;
 
 		case USB_REQ_GET_DESCRIPTOR:
@@ -1363,9 +1360,6 @@ static void dwc2_ep0_setup(struct dwc2_udc *dev)
 			debug_cond(DEBUG_SETUP != 0,
 				   "%s: *** USB_REQ_SET_INTERFACE (%d)\n",
 				   __func__, usb_ctrl->wValue);
-
-			if (usb_ctrl->bRequestType == USB_RECIP_INTERFACE)
-				reset_available = 1;
 
 			break;
 
@@ -1443,16 +1437,9 @@ static void dwc2_ep0_setup(struct dwc2_udc *dev)
  */
 static void dwc2_handle_ep0(struct dwc2_udc *dev)
 {
-	if (dev->ep0state == WAIT_FOR_SETUP) {
-		debug_cond(DEBUG_OUT_EP != 0,
-			   "%s: WAIT_FOR_SETUP\n", __func__);
-		dwc2_ep0_setup(dev);
-
-	} else {
-		debug_cond(DEBUG_OUT_EP != 0,
-			   "%s: strange state!!(state = %s)\n",
-			__func__, state_names[dev->ep0state]);
-	}
+	/* A new SETUP aborts the previous control transfer. */
+	dev->ep0state = WAIT_FOR_SETUP;
+	dwc2_ep0_setup(dev);
 }
 
 static void dwc2_ep0_kick(struct dwc2_udc *dev, struct dwc2_ep *ep)

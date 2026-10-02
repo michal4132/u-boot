@@ -455,6 +455,9 @@ int add_mtd_device(struct mtd_info *mtd)
 #endif
 
 	BUG_ON(mtd->writesize == 0);
+	/* A flag alone must never make raw MLC eligible for UBI. */
+	if ((mtd->flags & MTD_SLC_ON_MLC_EMULATION) && !mtd_slc_is_valid(mtd))
+		return -EINVAL;
 	mutex_lock(&mtd_table_mutex);
 
 	i = idr_alloc(&mtd_idr, mtd, 0, 0, GFP_KERNEL);

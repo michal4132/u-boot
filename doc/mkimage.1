@@ -306,7 +306,13 @@ properties.  A \(oqdata-offset\(cq of 0 indicates that it starts in the first
 .TQ
 .BI \-\-alignment " alignment"
 The alignment, in hexadecimal, that external data will be aligned to. This
-option only has an effect when \-E is specified.
+option has an effect on FIT external data when \-E is specified.
+.P
+For a Rockchip v1 rksd image with init:boot input, this instead aligns the
+complete image, including its 2 KiB header. The alignment must be a power of
+two of at least 0x800. Padding is added only to the boot component and is
+included in the ROM header lengths and encryption. The init component's
+SRAM footprint is unchanged. For example, \-B 4000 aligns to 32 sectors.
 .
 .TP
 .BI \-p " external-position"

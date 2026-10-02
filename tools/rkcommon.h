@@ -24,6 +24,27 @@ enum {
 int rkcommon_check_params(struct image_tool_params *params);
 
 /**
+ * rkcommon_check_usb_params() - validate an RC4 MaskROM USB payload
+ * @params: Image parameters; -n selects <soc>:471 or <soc>:472
+ *
+ * Return: 0 on success, nonzero on invalid parameters or input
+ */
+int rkcommon_check_usb_params(struct image_tool_params *params);
+
+/**
+ * rkcommon_set_usb_header() - encode one complete MaskROM USB stage
+ * @buf: Payload, modified in place
+ * @sbuf: Output file information
+ * @ifd: Output file descriptor
+ * @params: Parameters validated by rkcommon_check_usb_params()
+ *
+ * Code471 replaces the reserved first word with the SoC tag. Both stages
+ * use a continuous RC4 stream, without padding or CRC (the USB host adds it).
+ */
+void rkcommon_set_usb_header(void *buf, struct stat *sbuf, int ifd,
+			     struct image_tool_params *params);
+
+/**
  * rkcommon_get_spl_hdr() - get 4-bytes spl hdr for a Rockchip boot image
  *
  * Rockchip's bootrom requires the spl loader to start with a 4-bytes

@@ -213,25 +213,23 @@ unsigned long dfu_get_buf_size(void)
 
 unsigned char *dfu_get_buf(struct dfu_entity *dfu)
 {
-	char *s;
+	unsigned long buf_size;
 
-	/* manage several entity with several contraint */
-	if (dfu_buf && dfu->dev_type != dfu_buf_device_type)
+	buf_size = env_get_ulong("dfu_bufsiz", 0, CONFIG_SYS_DFU_DATA_BUF_SIZE);
+	if (!buf_size)
+		buf_size = CONFIG_SYS_DFU_DATA_BUF_SIZE;
+
+	if (dfu->max_buf_size && buf_size > dfu->max_buf_size)
+		buf_size = dfu->max_buf_size;
+
+	/* Alternate targets can have different buffer/eraseblock constraints. */
+	if (dfu_buf && (dfu->dev_type != dfu_buf_device_type ||
+		       dfu_buf_size != buf_size))
 		dfu_free_buf();
-
-	if (dfu_buf != NULL)
+	if (dfu_buf)
 		return dfu_buf;
 
-	s = env_get("dfu_bufsiz");
-	if (s)
-		dfu_buf_size = (unsigned long)simple_strtol(s, NULL, 0);
-
-	if (!s || !dfu_buf_size)
-		dfu_buf_size = CONFIG_SYS_DFU_DATA_BUF_SIZE;
-
-	if (dfu->max_buf_size && dfu_buf_size > dfu->max_buf_size)
-		dfu_buf_size = dfu->max_buf_size;
-
+	dfu_buf_size = buf_size;
 	dfu_buf = memalign(CONFIG_SYS_CACHELINE_SIZE, dfu_buf_size);
 	if (dfu_buf == NULL)
 		printf("%s: Could not memalign 0x%lx bytes\n",

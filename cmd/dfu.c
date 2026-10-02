@@ -16,6 +16,7 @@
 #include <console.h>
 #include <g_dnl.h>
 #include <usb.h>
+#include <usb_cdc_acm.h>
 #include <net.h>
 
 static int do_dfu(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
@@ -26,6 +27,7 @@ static int do_dfu(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
 
 #ifdef CONFIG_DFU_OVER_USB
 	char *usb_controller = argv[1];
+	int acm = 0;
 #endif
 	char *interface = NULL;
 	char *devstring = NULL;
@@ -64,8 +66,16 @@ static int do_dfu(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
 #ifdef CONFIG_DFU_OVER_USB
 	int controller_index = simple_strtoul(usb_controller, NULL, 0);
 	bool retry = false;
+
+	/* Keep the console suspended across DFU entity reinitialization. */
+	if (IS_ENABLED(CONFIG_USB_FUNCTION_ACM))
+		acm = usb_acm_suspend();
+
 	do {
+		retry = false;
 		ret = run_usb_dnl_gadget(controller_index, "usb_dnl_dfu");
+		if (ret)
+			goto done;
 
 		if (dfu_reinit_needed) {
 			dfu_free_entities();
@@ -79,6 +89,10 @@ static int do_dfu(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
 #endif
 done:
 	dfu_free_entities();
+#ifdef CONFIG_DFU_OVER_USB
+	if (IS_ENABLED(CONFIG_USB_FUNCTION_ACM) && acm && usb_acm_resume() && !ret)
+		ret = CMD_RET_FAILURE;
+#endif
 	return ret;
 }
 

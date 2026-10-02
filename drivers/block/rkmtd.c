@@ -14,6 +14,7 @@
  */
 
 #include <blk.h>
+#include <asm/unaligned.h>
 #include <dm.h>
 #include <nand.h>
 #include <part.h>
@@ -27,6 +28,7 @@
 #include <dm/root.h>
 #include <dm/uclass-internal.h>
 #include <linux/mtd/mtd.h>
+#include <linux/log2.h>
 #if !IS_ENABLED(CONFIG_SANDBOX)
 #include <linux/mtd/rawnand.h>
 #endif
@@ -121,7 +123,6 @@ struct nand_para_info nand_para_tbl[] = {
 	{6, {0xec, 0xde, 0x94, 0xc3, 0xa4, 0xca}, 0, 1, 32,  792, 2, 1,  688, 0x04c1, 11, 50, 40, 32, 3, 1, 1, 0, 1, {0, 0, 0, 0, 0}},
 };
 
-#if !IS_ENABLED(CONFIG_SANDBOX)
 static int rkmtd_write_oob(struct rkmtd_dev *plat, ulong off, u_char *datbuf, u_char *oobbuf)
 {
 	struct mtd_info *mtd = plat->mtd;
@@ -129,7 +130,6 @@ static int rkmtd_write_oob(struct rkmtd_dev *plat, ulong off, u_char *datbuf, u_
 	loff_t addr;
 	int ret;
 
-	off &= ~(mtd->writesize - 1);
 	addr = (loff_t)off;
 
 	memset(&ops, 0, sizeof(ops));
@@ -141,10 +141,10 @@ static int rkmtd_write_oob(struct rkmtd_dev *plat, ulong off, u_char *datbuf, u_
 	ret = mtd_write_oob(mtd, addr, &ops);
 	if (ret < 0) {
 		debug("Error (%d) writing page %08lx\n", ret, off);
-		return 1;
+		return ret;
 	}
 
-	return 0;
+	return ops.retlen == ops.len && ops.oobretlen == ops.ooblen ? 0 : -EIO;
 }
 
 static int rkmtd_read_oob(struct rkmtd_dev *plat, ulong off, u_char *datbuf, u_char *oobbuf)
@@ -154,7 +154,6 @@ static int rkmtd_read_oob(struct rkmtd_dev *plat, ulong off, u_char *datbuf, u_c
 	loff_t addr;
 	int ret;
 
-	off &= ~(mtd->writesize - 1);
 	addr = (loff_t)off;
 
 	memset(&ops, 0, sizeof(ops));
@@ -164,12 +163,12 @@ static int rkmtd_read_oob(struct rkmtd_dev *plat, ulong off, u_char *datbuf, u_c
 	ops.ooblen = mtd->oobsize;
 	ops.mode = MTD_OPS_PLACE_OOB;
 	ret = mtd_read_oob(mtd, addr, &ops);
-	if (ret < 0) {
+	if (ret < 0 && !mtd_is_bitflip(ret)) {
 		debug("Error (%d) reading page %08lx\n", ret, off);
-		return 1;
+		return ret;
 	}
 
-	return 0;
+	return ops.retlen == ops.len && ops.oobretlen == ops.ooblen ? 0 : -EIO;
 }
 
 static int rkmtd_erase(struct rkmtd_dev *plat, ulong off)
@@ -179,171 +178,216 @@ static int rkmtd_erase(struct rkmtd_dev *plat, ulong off)
 	loff_t addr;
 	int ret;
 
-	off &= ~(mtd->writesize - 1);
 	addr = (loff_t)off;
 
 	memset(&info, 0, sizeof(info));
 	info.mtd = mtd;
 	info.addr = addr;
 	info.len = mtd->erasesize;
-	info.scrub = 1;
+	info.scrub = 0;
 	ret = mtd_erase(mtd, &info);
 	if (ret) {
 		debug("Error (%d) erasing page %08lx\n", ret, off);
-		return 1;
+		return ret;
 	}
 
 	return 0;
 }
-#endif
-void rkmtd_scan_block(struct rkmtd_dev *plat)
+
+static int rkmtd_header(struct rkmtd_dev *plat, const void *data,
+			u32 *offset, u32 *size)
 {
-	plat->blk_counter = 0;
+	struct sector0 hdr;
 
-#if !IS_ENABLED(CONFIG_SANDBOX)
-	u32 blk;
-
-	for (blk = 0; blk < plat->boot_blks; blk++) {
-		rkmtd_read_oob(plat, blk * plat->mtd->erasesize, plat->datbuf, plat->oobbuf);
-		if (*(u32 *)plat->datbuf == RK_TAG) {
-			struct sector0 *sec0 = (struct sector0 *)plat->datbuf;
-
-			rkmtd_rc4(plat->datbuf, 512);
-
-			plat->idblock[plat->blk_counter].blk = blk;
-			plat->idblock[plat->blk_counter].offset = sec0->boot_code1_offset;
-			plat->idblock[plat->blk_counter].boot_size = sec0->flash_boot_size;
-
-			debug("\nblk       : %d\n", plat->idblock[plat->blk_counter].blk);
-			debug("offset    : %d\n", plat->idblock[plat->blk_counter].offset);
-			debug("boot_size : %d\n", plat->idblock[plat->blk_counter].boot_size);
-
-			plat->blk_counter += 1;
-
-			if (plat->blk_counter >= ARRAY_SIZE(plat->idblock))
-				return;
-		}
-	}
-#endif
+	memcpy(&hdr, data, sizeof(hdr));
+	rkmtd_rc4((void *)&hdr, sizeof(hdr));
+	*offset = le16_to_cpu(hdr.boot_code1_offset);
+	*size = le16_to_cpu(hdr.flash_boot_size);
+	if (le32_to_cpu(hdr.magic) != 0x0ff0aa55 ||
+	    le32_to_cpu(hdr.rc4_flag) > 1 || *offset != 4 ||
+	    !*size || (*size & 3) || *size > BUF_SIZE / 512 - *offset ||
+	    !le16_to_cpu(hdr.flash_data_size) ||
+	    (le16_to_cpu(hdr.flash_data_size) & 3) ||
+	    le16_to_cpu(hdr.flash_data_size) > *size)
+		return -EINVAL;
+	return 0;
 }
 
-void rkmtd_read_block(struct rkmtd_dev *plat, u32 idx, u8 *buf)
+/* The table is local to an eraseblock, never extended across its boundary. */
+static u32 rkmtd_page_count(struct rkmtd_dev *plat)
 {
-#if !IS_ENABLED(CONFIG_SANDBOX)
+	u32 i, pages = plat->mtd->erasesize / plat->mtd->writesize;
+
+	for (i = 0; i < ARRAY_SIZE(plat->page_table); i++)
+		if (plat->page_table[i] >= pages ||
+		    (i && plat->page_table[i] <= plat->page_table[i - 1]))
+			break;
+	return i;
+}
+
+static bool rkmtd_valid_page(struct rkmtd_dev *plat, u32 page)
+{
+	u32 i, count = rkmtd_page_count(plat);
+
+	for (i = 0; i < count; i++)
+		if (plat->page_table[i] == page)
+			return true;
+	return false;
+}
+
+static int rkmtd_scan_block(struct rkmtd_dev *plat)
+{
+	u32 blk, offset, size;
+	int ret;
+
+	plat->blk_counter = 0;
+	for (blk = 0; blk < plat->boot_blks; blk++) {
+		ret = rkmtd_read_oob(plat, blk * plat->mtd->erasesize,
+				     plat->datbuf, plat->oobbuf);
+		/* An unreadable copy must never be offered as a valid image. */
+		if (ret == -EBADMSG)
+			continue;
+		if (ret)
+			return ret;
+		if (rkmtd_header(plat, plat->datbuf, &offset, &size))
+			continue;
+		plat->idblock[plat->blk_counter++] = (struct bootblk){blk, size, offset};
+	}
+	return 0;
+}
+
+static int rkmtd_read_block(struct rkmtd_dev *plat, u32 idx, u8 *buf, bool verify)
+{
 	ulong off = plat->idblock[idx].blk * plat->mtd->erasesize;
-	struct nand_chip *chip = mtd_to_nand(plat->mtd);
-	struct nand_ecc_ctrl *ecc = &chip->ecc;
+	u32 pages = plat->mtd->erasesize / plat->mtd->writesize;
+	u32 first = plat->idblock[idx].blk * pages;
+	u64 next;
 	int counter = 0;
 	u32 spare0 = 0;
-	u32 *p_spare;
-	int sector;
-	int page;
+	u32 sector, page, previous = 0, offset, size;
+	int ret;
 
-	rkmtd_read_oob(plat, off,
-		       plat->datbuf, plat->oobbuf);
+	ret = rkmtd_read_oob(plat, off, plat->datbuf, plat->oobbuf);
+	if (ret)
+		return ret;
+	ret = rkmtd_header(plat, plat->datbuf, &offset, &size);
+	if (ret || offset != plat->idblock[idx].offset || size != plat->idblock[idx].boot_size)
+		return ret ? ret : -EINVAL;
+	if (verify && (get_unaligned_le32(plat->oobbuf) != UINT_MAX ||
+	    get_unaligned_le32(plat->oobbuf +
+		(plat->mtd->writesize / STEP_SIZE - 1) * NFC_SYS_DATA_SIZE) != UINT_MAX))
+		return -EIO;
 
 	memcpy(buf, plat->datbuf, BLK_SIZE);
+	plat->read_pages[0] = first;
 
 	while (counter < plat->idblock[idx].boot_size) {
-		if (spare0)
-			page = (plat->idblock[idx].offset + spare0) / 4;
-		else
-			page = (plat->idblock[idx].offset + counter) / 4;
-
-		rkmtd_read_oob(plat,
+		next = ((u64)offset + (spare0 ? spare0 : counter)) / 4;
+		if (next <= previous || next >= (u64)plat->boot_blks * pages - first)
+			return -EINVAL;
+		page = next;
+		if (!rkmtd_valid_page(plat, (first + page) % pages))
+			return -EINVAL;
+		previous = page;
+		ret = rkmtd_read_oob(plat,
 			       off + page * plat->mtd->writesize,
 			       plat->datbuf, plat->oobbuf);
+		if (ret)
+			return ret;
 
 		sector = plat->idblock[idx].offset + counter;
+		plat->read_pages[sector / 4] = first + page;
 
 		memcpy(&buf[(sector / 4) * BLK_SIZE], plat->datbuf, BLK_SIZE);
 
-		p_spare = (u32 *)&plat->oobbuf[(ecc->steps - 1) * NFC_SYS_DATA_SIZE];
-
-		spare0 = *p_spare;
-		if (spare0 == -1)
-			break;
-
 		counter += 4;
+		spare0 = get_unaligned_le32(plat->oobbuf +
+			(plat->mtd->writesize / STEP_SIZE - 1) * NFC_SYS_DATA_SIZE);
+		/* The ROM rejects 0xffffffff even on the final payload page. */
+		if (spare0 == UINT_MAX || (spare0 & 3))
+			return -EINVAL;
+		if (verify && (get_unaligned_le32(plat->oobbuf) != UINT_MAX ||
+		    (counter == size && spare0)))
+			return -EIO;
 	}
-#endif
+	return 0;
 }
 
-void rkmtd_write_block(struct rkmtd_dev *plat, u32 idx, u8 *buf)
+/* One fixed contiguous slot; bad blocks are errors, never implicit relocation. */
+static int rkmtd_plan_write(struct rkmtd_dev *plat)
 {
-#if !IS_ENABLED(CONFIG_SANDBOX)
-	ulong off = plat->idblock[idx].blk * plat->mtd->erasesize;
-	struct nand_chip *chip = mtd_to_nand(plat->mtd);
-	struct nand_ecc_ctrl *ecc = &chip->ecc;
-	int counter = 0;
-	u32 *p_spare;
-	int sector;
-	int page;
-	int j, w, r;
+	u32 pages = plat->mtd->erasesize / plat->mtd->writesize;
+	u32 count = (plat->offset + plat->boot_size) / 4;
+	u32 slots = rkmtd_page_count(plat);
+	u32 blocks, i, block;
+	int ret;
 
-	rkmtd_erase(plat, off);
+	if (slots < 2 || plat->page_table[0] || plat->page_table[1] != 1)
+		return -EINVAL;
+	/* Retain the qualified 128-page subset of this Micron lower-page map. */
+	slots = rounddown_pow_of_two(slots);
+	blocks = DIV_ROUND_UP(RKMTD_IMAGE_PAGES, slots);
+	if (plat->write_start >= plat->boot_blks ||
+	    blocks > plat->boot_blks - plat->write_start)
+		return -ENOSPC;
+	blocks = DIV_ROUND_UP(count, slots);
+	for (i = 0; i < blocks; i++) {
+		block = plat->write_start + i;
+		ret = mtd_block_isbad(plat->mtd, (loff_t)block * plat->mtd->erasesize);
+		if (ret) {
+			printf("RKMTD: slot block %u unavailable (%d)\n", block, ret);
+			return ret < 0 ? ret : -EIO;
+		}
+	}
+	for (i = 0; i < count; i++)
+		plat->write_pages[i] = (plat->write_start + i / slots) * pages +
+				      plat->page_table[i % slots];
+	return 0;
+}
 
-	memset(plat->datbuf, 0xff, plat->mtd->writesize);
-	memcpy(plat->datbuf, buf, BLK_SIZE);
-	memset(plat->oobbuf, 0xff, plat->mtd->oobsize);
+static int rkmtd_write_image(struct rkmtd_dev *plat, u8 *buf)
+{
+	u32 pages = plat->mtd->erasesize / plat->mtd->writesize;
+	u32 count = (plat->offset + plat->boot_size) / 4;
+	u32 i, row, block, previous = UINT_MAX;
+	u32 link_offset = (plat->mtd->writesize / STEP_SIZE - 1) * NFC_SYS_DATA_SIZE;
+	int ret;
 
-	rkmtd_write_oob(plat, off,
-			plat->datbuf, plat->oobbuf);
-
-	while (counter < plat->idblock[idx].boot_size) {
-		sector = plat->idblock[idx].offset + counter;
-
+	ret = rkmtd_plan_write(plat);
+	if (ret)
+		return ret;
+	printf("RKMTD: writing %u bytes to boot blocks %u..%u\n",
+	       count * BLK_SIZE, plat->write_start, plat->write_pages[count - 1] / pages);
+	for (i = 0; i < count; i++) {
+		row = plat->write_pages[i];
+		block = row / pages;
+		if (block != previous) {
+			ret = rkmtd_erase(plat, block * plat->mtd->erasesize);
+			if (ret)
+				return ret;
+			previous = block;
+		}
 		memset(plat->datbuf, 0xff, plat->mtd->writesize);
-		memcpy(plat->datbuf, &buf[(sector / 4) * BLK_SIZE], BLK_SIZE);
+		memcpy(plat->datbuf, buf + i * BLK_SIZE, BLK_SIZE);
 		memset(plat->oobbuf, 0xff, plat->mtd->oobsize);
-
-		p_spare = (u32 *)&plat->oobbuf[(ecc->steps - 1) * NFC_SYS_DATA_SIZE];
-
-		*p_spare = (plat->page_table[sector / 4 + 1] - 1) * 4;
-
-		page = plat->page_table[sector / 4];
-
-		rkmtd_write_oob(plat,
-				off + page * plat->mtd->writesize,
-				plat->datbuf, plat->oobbuf);
-
-		counter += 4;
+		if (i)
+			put_unaligned_le32(i + 1 == count ? 0 :
+				(plat->write_pages[i + 1] - plat->write_pages[0] - 1) * 4,
+				plat->oobbuf + link_offset);
+		ret = rkmtd_write_oob(plat, (ulong)row * plat->mtd->writesize,
+				     plat->datbuf, plat->oobbuf);
+		if (ret)
+			return ret;
 	}
-
+	plat->idblock[0] = (struct bootblk){plat->write_start, plat->boot_size, plat->offset};
 	memset(plat->check, 0, BUF_SIZE);
-	rkmtd_read_block(plat, idx, plat->check);
-
-	for (j = 0; j < BLK_SIZE; j++) {
-		w = *(buf + j);
-		r = *(plat->check + j);
-
-		if (r != w)
-			goto dumpblock;
-	}
-
-	for (j = 0; j < (plat->idblock[idx].boot_size * 512); j++) {
-		w = *(buf + plat->idblock[idx].offset * 512 + j);
-		r = *(plat->check + plat->idblock[idx].offset * 512  + j);
-
-		if (r != w)
-			goto dumpblock;
-	}
-
-	debug("write OK\n");
-	return;
-
-dumpblock:
-	debug("write and check error:%x r=%x w=%x\n", j, r, w);
-
-	plat->idblock[idx].offset = 0;
-	plat->idblock[idx].boot_size = 0;
-
-	memset(plat->datbuf, 0xff, plat->mtd->writesize);
-	memset(plat->datbuf, 0, BLK_SIZE);
-	memset(plat->oobbuf, 0xff, plat->mtd->oobsize);
-
-	rkmtd_write_oob(plat, off, plat->datbuf, plat->oobbuf);
-#endif
+	ret = rkmtd_read_block(plat, 0, plat->check, true);
+	if (ret)
+		return ret;
+	if (memcmp(buf, plat->check, count * BLK_SIZE) ||
+	    memcmp(plat->write_pages, plat->read_pages, count * sizeof(u32)))
+		return -EIO;
+	return rkmtd_scan_block(plat);
 }
 
 ulong rkmtd_bread(struct udevice *udev, lbaint_t start,
@@ -358,8 +402,8 @@ ulong rkmtd_bread(struct udevice *udev, lbaint_t start,
 	if (blkcnt == 0)
 		return 0;
 
-	if (start > (block_dev->lba - 1) ||
-	    (start + blkcnt) > block_dev->lba)
+	if (plat->failed || plat->idb_need_write_back || start >= block_dev->lba ||
+	    blkcnt > block_dev->lba - start)
 		return 0;
 
 	memset(dst, 0, blkcnt * block_dev->blksz);
@@ -399,99 +443,42 @@ ulong rkmtd_bread(struct udevice *udev, lbaint_t start,
 ulong rkmtd_bwrite(struct udevice *udev, lbaint_t start,
 		   lbaint_t blkcnt, const void *src)
 {
-	struct blk_desc *block_dev = dev_get_uclass_plat(udev);
 	struct udevice *parent_dev = dev_get_parent(udev);
 	struct rkmtd_dev *plat = dev_get_plat(parent_dev);
-	struct sector0 *sec0;
-	int i, j;
+	int ret;
 
 	if (blkcnt == 0)
 		return 0;
-
-	if (start > (block_dev->lba - 1) ||
-	    (start + blkcnt) > block_dev->lba)
-		return 0;
-
-	for (i = start; i < (start + blkcnt); i++) {
-		debug("wr      : %d\n", i);
-
-		if (i >= 64 && i < (block_dev->lba - 33)) {
-			if (i == 64) {
-				debug("first block\n");
-
-				plat->idb_need_write_back = 1;
-				memset(plat->idb, 0, BUF_SIZE);
-			}
-
-			if (plat->idb_need_write_back) {
-				char *buf = (char *)src;
-
-				memcpy(&plat->idb[(i - 64) * block_dev->blksz],
-				       &buf[(i - start) * block_dev->blksz],
-				       block_dev->blksz);
-
-				if (i == 64) {
-					memcpy(plat->check, plat->idb, 512);
-
-					if (*(u32 *)plat->check == RK_TAG) {
-						rkmtd_rc4(plat->check, 512);
-
-						sec0 = (struct sector0 *)plat->check;
-						plat->offset = sec0->boot_code1_offset;
-						plat->boot_size = sec0->flash_boot_size;
-
-						if (plat->offset + plat->boot_size > 512) {
-							debug("max size limit\n");
-							plat->idb_need_write_back = 0;
-						}
-					} else {
-						debug("no IDB block found\n");
-						plat->idb_need_write_back = 0;
-					}
-				}
-
-				if (i == (64 + plat->offset + plat->boot_size - 1)) {
-					debug("last block\n");
-
-					plat->idb_need_write_back = 0;
-
-					if (!plat->blk_counter) {
-						plat->idblock[0].blk = 2;
-						plat->idblock[1].blk = 3;
-						plat->idblock[2].blk = 4;
-						plat->idblock[3].blk = 5;
-						plat->idblock[4].blk = 6;
-						plat->blk_counter = 5;
-					}
-
-					for (j = 0; j < plat->blk_counter; j++) {
-						if (plat->idblock[j].blk < plat->boot_blks) {
-							plat->idblock[j].offset = plat->offset;
-							plat->idblock[j].boot_size = plat->boot_size;
-							rkmtd_write_block(plat, j, plat->idb);
-						}
-					}
-
-					rkmtd_scan_block(plat);
-
-					if (!IS_ENABLED(CONFIG_SANDBOX))
-						memset(plat->idb, 0, BUF_SIZE);
-
-					if (plat->blk_counter)
-						rkmtd_read_block(plat, 0, plat->idb);
-				}
-			}
-		} else if (plat->idb_need_write_back) {
-			plat->idb_need_write_back = 0;
-
-			memset(plat->idb, 0, BUF_SIZE);
-
-			if (plat->blk_counter)
-				rkmtd_read_block(plat, 0, plat->idb);
+	if (plat->failed || start < 64 || start >= 64 + BUF_SIZE / 512 ||
+	    blkcnt > 64 + BUF_SIZE / 512 - start)
+		goto fail;
+	if (!plat->idb_need_write_back) {
+		if (start != 64)
+			goto fail;
+		ret = rkmtd_header(plat, src, &plat->offset, &plat->boot_size);
+		if (ret)
+			goto fail;
+		plat->idb_need_write_back = 1;
+		plat->next_sector = 64;
+		memset(plat->idb, 0, BUF_SIZE);
+	}
+	if (start != plat->next_sector || start + blkcnt > 64 + plat->offset + plat->boot_size)
+		goto fail;
+	memcpy(plat->idb + (start - 64) * 512, src, blkcnt * 512);
+	plat->next_sector += blkcnt;
+	if (plat->next_sector == 64 + plat->offset + plat->boot_size) {
+		plat->idb_need_write_back = 0;
+		ret = rkmtd_write_image(plat, (void *)plat->idb);
+		if (ret) {
+			printf("RKMTD: boot slot update failed: %d\n", ret);
+			goto fail;
 		}
 	}
-
 	return blkcnt;
+fail:
+	plat->idb_need_write_back = 0;
+	plat->failed = true;
+	return 0;
 }
 
 static const struct blk_ops rkmtd_blk_ops = {
@@ -836,17 +823,22 @@ static int rkmtd_attach_mtd(struct udevice *dev)
 		return -ENOMEM;
 
 	mtd = plat->mtd;
-	mtd->erasesize = 2 ^ 3 * BLK_SIZE;
-	mtd->writesize = BLK_SIZE;
-	mtd->oobsize = BLK_SIZE / STEP_SIZE * NFC_SYS_DATA_SIZE;
+	mtd->erasesize = 0x200000;
+	mtd->writesize = 8192;
+	mtd->oobsize = 744;
+	mtd->size = 0x800000;
+	mtd->flags = MTD_CAP_NANDFLASH;
 	plat->boot_blks = 0;
-	plat->lsb_mode = 0;
+	plat->lsb_mode = 3;
 #else
 	struct nand_chip *chip;
 	u8 id[6];
 	int i, j;
 	u32 tmp;
 
+	/* CMD_NAND is optional; binding RKMTD must also work without it. */
+	if (!get_nand_dev_by_index(0))
+		nand_init();
 	mtd = get_nand_dev_by_index(0);
 	if (!mtd)
 		return -ENOSYS;
@@ -855,15 +847,19 @@ static int rkmtd_attach_mtd(struct udevice *dev)
 
 	ret = ofnode_read_u32(chip->flash_node, "rockchip,boot-blks", &tmp);
 	plat->boot_blks = ret ? 0 : tmp;
+	ret = ofnode_read_u32(chip->flash_node, "rockchip,boot-write-start", &tmp);
+	plat->write_start = ret ? 0 : tmp;
 	plat->mtd = mtd;
 
 	if (chip->select_chip)
 		chip->select_chip(mtd, 0);
 
-	nand_readid_op(chip, 0, id, 6);
+	ret = nand_readid_op(chip, 0, id, sizeof(id));
 
 	if (chip->select_chip)
 		chip->select_chip(mtd, -1);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < ARRAY_SIZE(nand_para_tbl); i++) {
 		plat->info = (struct nand_para_info *)&nand_para_tbl[i];
@@ -887,8 +883,19 @@ valid:
 
 	debug("\n");
 #endif
+	if (mtd->writesize < BLK_SIZE || mtd->writesize % STEP_SIZE ||
+	    mtd->oobsize < mtd->writesize / STEP_SIZE * NFC_SYS_DATA_SIZE ||
+	    !mtd->erasesize || mtd->erasesize % mtd->writesize ||
+	    (u64)plat->boot_blks * mtd->erasesize > mtd->size ||
+	    (u64)plat->boot_blks * (mtd->erasesize / mtd->writesize) > UINT_MAX ||
+	    plat->write_start > plat->boot_blks)
+		return -EINVAL;
 
 	rkmtd_build_page_table(plat);
+	plat->idblock = devm_kcalloc(dev, max(plat->boot_blks, 1U),
+				    sizeof(*plat->idblock), GFP_KERNEL);
+	if (!plat->idblock)
+		return -ENOMEM;
 
 	plat->datbuf = devm_kzalloc(dev, mtd->writesize, GFP_KERNEL);
 	if (!plat->datbuf)
@@ -910,12 +917,18 @@ valid:
 		return -ENOENT;
 	}
 
-	rkmtd_scan_block(plat);
+	ret = rkmtd_scan_block(plat);
+	if (ret)
+		return ret;
 
 	memset(plat->idb, 0, BUF_SIZE);
 
-	if (plat->blk_counter)
-		rkmtd_read_block(plat, 0, plat->idb);
+	/* Blank NAND is valid. Never require a previously installed loader. */
+	if (plat->blk_counter) {
+		ret = rkmtd_read_block(plat, 0, (void *)plat->idb, false);
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }

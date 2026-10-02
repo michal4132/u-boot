@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-2.0+
+
+/dts-v1/;
+
+#include <config.h>
+
+/* Packaging-only tree, selected by CONFIG_BINMAN_DTB. */
+/ {
+	binman {
+		multiple-images;
+
+#ifdef CONFIG_ROCKCHIP_RK3026_SPL_NAND
+		bootloader {
+			filename = "idbloader.img";
+
+			/* BootROM loads both stages from this IDB. */
+			mkimage {
+				args = "-n", CONFIG_SYS_SOC, "-T", "rksd", "-B", "4000";
+				multiple-data-files;
+
+				u-boot-spl {
+					no-expanded;
+				};
+
+				u-boot {
+					no-expanded;
+				};
+			};
+		};
+#endif
+#ifdef CONFIG_ROCKCHIP_RK3026_SPL_USB
+		/* rkflashtool adds the CRC to each of these standalone stages. */
+		usb471 {
+			filename = "u-boot-rockchip-usb471.bin";
+			mkimage {
+				args = "-n", "rk3026:471", "-T", "rkusb";
+				u-boot-spl {
+					no-expanded;
+				};
+			};
+		};
+
+		usb472 {
+			filename = "u-boot-rockchip-usb472.bin";
+			mkimage {
+				args = "-n", "rk3026:472", "-T", "rkusb";
+				u-boot {
+					no-expanded;
+				};
+			};
+		};
+#endif
+	};
+};

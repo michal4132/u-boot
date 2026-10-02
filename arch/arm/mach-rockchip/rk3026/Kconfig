@@ -1,0 +1,46 @@
+if ROCKCHIP_RK3026
+
+config TARGET_POWER_SD_RK3026
+	bool "Power SD RK3026 tablet"
+	help
+	  Power SD tablet using an RK3026 and raw NAND. Select the native
+	  BootROM-return SPL configuration for the NAND or MaskROM USB chain.
+	  Both entry configurations build SPL and the same full U-Boot.
+
+choice
+	prompt "RK3026 SPL BootROM entry path"
+	depends on TARGET_POWER_SD_RK3026 && SPL
+	default ROCKCHIP_RK3026_SPL_NAND
+	help
+	  Select the BootROM entry/recovery policy and image packaging.
+	  Both variants share startup, clock/DDR initialization and full U-Boot.
+	  SPL initializes DDR and returns to BootROM to load U-Boot; it needs
+	  no NAND driver or TPL. Both stages use the standard ARM toolchain;
+	  SPL uses Thumb and size optimization to fit the SRAM image budget.
+
+config ROCKCHIP_RK3026_SPL_NAND
+	bool "NAND"
+	help
+	  Initialize DDR for the NAND storage path, then return to BootROM.
+	  BootROM reads U-Boot from NAND; SPL needs no NAND or FTL driver.
+
+config ROCKCHIP_RK3026_SPL_USB
+	bool "MaskROM USB"
+	help
+	  Initialize DDR on cold or warm entry and return to BootROM so the
+	  host can upload U-Boot with Code472.
+	  Unlike the NAND policy, a download request must initialize DDR rather
+	  than skip the boot candidate. Both profiles use the same hardware
+	  initialization and halt in SRAM on actual initialization failure.
+
+endchoice
+
+config ROCKCHIP_BOOT_MODE_REG
+	default 0x200081d8
+
+config SYS_SOC
+	default "rk3026"
+
+source "board/power-sd/rk3026/Kconfig"
+
+endif

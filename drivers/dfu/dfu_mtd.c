@@ -46,24 +46,33 @@ static int mtd_block_op(enum dfu_op op, struct dfu_entity *dfu,
 		*len = dfu->data.mtd.size;
 		return 0;
 	}
+	if (*len < 0)
+		return -EINVAL;
+	if (!*len)
+		return 0;
+	if (offset >= dfu->data.mtd.size ||
+	    dfu->bad_skip >= dfu->data.mtd.size - offset) {
+		*len = 0;
+		return op == DFU_OP_READ ? 0 : -ENOSPC;
+	}
 
 	off = lock_ofs = dfu->data.mtd.start + offset + dfu->bad_skip;
 	lim = dfu->data.mtd.start + dfu->data.mtd.size;
 
-	if (off >= lim) {
-		printf("Limit reached 0x%llx\n", lim);
-		*len = 0;
-		return op == DFU_OP_READ ? 0 : -EIO;
-	}
-	/* limit request with the available size */
-	if (off + *len >= lim)
+	/* Reads may end at the boundary; never silently truncate a download. */
+	if (*len > lim - off) {
+		if (op == DFU_OP_WRITE)
+			return -ENOSPC;
 		*len = lim - off;
+	}
 
 	if (!mtd_is_aligned_with_block_size(mtd, off)) {
 		printf("Offset not aligned with a block (0x%x)\n",
 		       mtd->erasesize);
-		return 0;
+		return -EINVAL;
 	}
+	if (op == DFU_OP_WRITE && has_pages && *len % mtd->writesize)
+		return -EINVAL;
 
 	/* first erase */
 	if (op == DFU_OP_WRITE) {
@@ -79,7 +88,7 @@ static int mtd_block_op(enum dfu_op op, struct dfu_entity *dfu,
 		ret = mtd_unlock(mtd, lock_ofs, lock_len);
 		if (ret && ret != -EOPNOTSUPP) {
 			printf("MTD device unlock failed\n");
-			return 0;
+			return ret;
 		}
 
 		while (remaining) {
@@ -91,6 +100,8 @@ static int mtd_block_op(enum dfu_op op, struct dfu_entity *dfu,
 
 			/* Skip the block if it is bad, don't erase it again */
 			ret = mtd_block_isbad(mtd, erase_op.addr);
+			if (ret < 0)
+				return ret;
 			if (ret) {
 				printf("Skipping %s at 0x%08llx\n",
 				       ret == 1 ? "bad block" : "bbt reserved",
@@ -100,6 +111,8 @@ static int mtd_block_op(enum dfu_op op, struct dfu_entity *dfu,
 			}
 
 			ret = mtd_erase(mtd, &erase_op);
+			if (!ret && erase_op.state == MTD_ERASE_FAILED)
+				ret = -EIO;
 
 			if (ret) {
 				/* If this is not -EIO, we have no idea what to do. */
@@ -147,11 +160,15 @@ static int mtd_block_op(enum dfu_op op, struct dfu_entity *dfu,
 		}
 
 		/* Skip the block if it is bad */
-		if (mtd_is_aligned_with_block_size(mtd, off) &&
-		    mtd_block_isbad(mtd, off)) {
-			off += mtd->erasesize;
-			dfu->bad_skip += mtd->erasesize;
-			continue;
+		if (mtd_is_aligned_with_block_size(mtd, off)) {
+			ret = mtd_block_isbad(mtd, off);
+			if (ret < 0)
+				return ret;
+			if (ret) {
+				off += mtd->erasesize;
+				dfu->bad_skip += mtd->erasesize;
+				continue;
+			}
 		}
 
 		if (op == DFU_OP_READ)
@@ -159,17 +176,20 @@ static int mtd_block_op(enum dfu_op op, struct dfu_entity *dfu,
 		else if (has_pages && dfu->data.mtd.ubi && mtd_page_is_empty(&io_op)) {
 			/* in case of ubi partition, do not write an empty page, only skip it */
 			ret = 0;
-			io_op.retlen = mtd->writesize;
-			io_op.oobretlen = mtd->oobsize;
+			io_op.retlen = io_op.len;
+			io_op.oobretlen = 0;
 		} else {
 			ret = mtd_write_oob(mtd, off, &io_op);
 		}
 
-		if (ret) {
+		if (ret && !(op == DFU_OP_READ && mtd_is_bitflip(ret))) {
 			printf("Failure while %s at offset 0x%llx\n",
 			       op == DFU_OP_READ ? "reading" : "writing", off);
-			return -EIO;
+			return ret;
 		}
+		if (io_op.retlen != io_op.len)
+			return -EIO;
+		ret = 0;
 
 		off += io_op.retlen;
 		remaining -= io_op.retlen;
@@ -193,7 +213,7 @@ static int mtd_block_op(enum dfu_op op, struct dfu_entity *dfu,
 
 static int dfu_get_medium_size_mtd(struct dfu_entity *dfu, u64 *size)
 {
-	*size = dfu->data.mtd.info->size;
+	*size = dfu->data.mtd.size;
 
 	return 0;
 }
@@ -242,6 +262,9 @@ static int dfu_flush_medium_mtd(struct dfu_entity *dfu)
 	if (dfu->data.mtd.ubi) {
 		struct erase_info erase_op = {};
 
+		if (dfu->offset > dfu->data.mtd.size ||
+		    dfu->bad_skip > dfu->data.mtd.size - dfu->offset)
+			return -ENOSPC;
 		erase_op.mtd = dfu->data.mtd.info;
 		erase_op.addr = round_up(dfu->data.mtd.start + dfu->offset +
 					 dfu->bad_skip, mtd->erasesize);
@@ -252,14 +275,18 @@ static int dfu_flush_medium_mtd(struct dfu_entity *dfu)
 			    erase_op.addr;
 
 		while (remaining) {
-			ret = mtd_erase(mtd, &erase_op);
-
-			if (ret) {
-				/* Abort if its not a bad block error */
-				if (ret != -EIO)
-					break;
+			ret = mtd_block_isbad(mtd, erase_op.addr);
+			if (ret < 0)
+				return ret;
+			if (ret > 0) {
 				printf("Skipping bad block at 0x%08llx\n",
 				       erase_op.addr);
+			} else {
+				ret = mtd_erase(mtd, &erase_op);
+				if (ret)
+					return ret;
+				if (erase_op.state == MTD_ERASE_FAILED)
+					return -EIO;
 			}
 
 			/* Skip bad block and continue behind it */
@@ -283,49 +310,55 @@ static unsigned int dfu_polltimeout_mtd(struct dfu_entity *dfu)
 	return DFU_DEFAULT_POLL_TIMEOUT;
 }
 
+static void dfu_free_entity_mtd(struct dfu_entity *dfu)
+{
+	put_mtd_device(dfu->data.mtd.info);
+	dfu->data.mtd.info = NULL;
+}
+
 int dfu_fill_entity_mtd(struct dfu_entity *dfu, char *devstr, char **argv, int argc)
 {
 	char *s;
 	struct mtd_info *mtd;
-	int part;
+	int part, ret;
 
-	/* register partitions with MTDIDS/MTDPARTS or OF fallback */
-	mtd_probe_devices();
-
-	mtd = get_mtd_device_nm(devstr);
-	if (IS_ERR_OR_NULL(mtd))
-		return -ENODEV;
-	put_mtd_device(mtd);
-
-	dfu->dev_type = DFU_DEV_MTD;
-	dfu->data.mtd.info = mtd;
-	dfu->max_buf_size = mtd->erasesize;
 	if (argc < 1)
 		return -EINVAL;
+	/* Probe before looking up a device: probing may recreate partitions. */
+	ret = mtd_probe_devices();
+	if (ret)
+		return ret;
+
+	mtd = get_mtd_device_nm(devstr);
+	if (IS_ERR(mtd))
+		return PTR_ERR(mtd);
+
+	ret = -EINVAL;
+	dfu->data.mtd.ubi = 0;
 
 	if (!strcmp(argv[0], "raw")) {
 		if (argc != 3)
-			return -EINVAL;
+			goto out;
 		dfu->layout = DFU_RAW_ADDR;
-		dfu->data.mtd.start = hextoul(argv[1], &s);
-		if (*s)
-			return -EINVAL;
-		dfu->data.mtd.size = hextoul(argv[2], &s);
-		if (*s)
-			return -EINVAL;
+		dfu->data.mtd.start = hextoull(argv[1], &s);
+		if (s == argv[1] || *s)
+			goto out;
+		dfu->data.mtd.size = hextoull(argv[2], &s);
+		if (s == argv[2] || *s)
+			goto out;
 	} else if ((!strcmp(argv[0], "part")) || (!strcmp(argv[0], "partubi"))) {
 		struct mtd_info *partition;
 		int partnum = 0;
 		bool part_found = false;
 
 		if (argc != 2)
-			return -EINVAL;
+			goto out;
 
 		dfu->layout = DFU_RAW_ADDR;
 
 		part = dectoul(argv[1], &s);
-		if (*s)
-			return -EINVAL;
+		if (s == argv[1] || *s || part <= 0)
+			goto out;
 
 		partnum = 0;
 		list_for_each_entry(partition, &mtd->partitions, node) {
@@ -337,38 +370,58 @@ int dfu_fill_entity_mtd(struct dfu_entity *dfu, char *devstr, char **argv, int a
 		}
 		if (!part_found) {
 			printf("No partition %d in %s\n", part, mtd->name);
-			return -1;
+			goto out;
 		}
 		log_debug("partition %d:%s in %s\n", partnum, partition->name, mtd->name);
 
-		dfu->data.mtd.start = partition->offset;
-		dfu->data.mtd.size = partition->size;
+		/* Keep the partition's geometry, permissions and I/O callbacks. */
+		partition = get_mtd_device(partition, -1);
+		if (IS_ERR(partition)) {
+			ret = PTR_ERR(partition);
+			goto out;
+		}
+		put_mtd_device(mtd);
+		mtd = partition;
+		dfu->data.mtd.start = 0;
+		dfu->data.mtd.size = mtd->size;
 		if (!strcmp(argv[0], "partubi"))
 			dfu->data.mtd.ubi = 1;
 	} else {
 		printf("%s: Memory layout (%s) not supported!\n", __func__, argv[0]);
-		return -1;
+		goto out;
 	}
 
+	if (!mtd->erasesize || !dfu->data.mtd.size ||
+	    dfu->data.mtd.start >= mtd->size ||
+	    dfu->data.mtd.size > mtd->size - dfu->data.mtd.start)
+		goto out;
 	if (!mtd_is_aligned_with_block_size(mtd, dfu->data.mtd.start)) {
 		printf("Offset not aligned with a block (0x%x)\n",
 		       mtd->erasesize);
-		return -EINVAL;
+		goto out;
 	}
 	if (!mtd_is_aligned_with_block_size(mtd, dfu->data.mtd.size)) {
 		printf("Size not aligned with a block (0x%x)\n",
 		       mtd->erasesize);
-		return -EINVAL;
+		goto out;
 	}
 
+	dfu->dev_type = DFU_DEV_MTD;
+	dfu->data.mtd.info = mtd;
+	dfu->max_buf_size = mtd->erasesize;
 	dfu->get_medium_size = dfu_get_medium_size_mtd;
 	dfu->read_medium = dfu_read_medium_mtd;
 	dfu->write_medium = dfu_write_medium_mtd;
 	dfu->flush_medium = dfu_flush_medium_mtd;
 	dfu->poll_timeout = dfu_polltimeout_mtd;
+	dfu->free_entity = dfu_free_entity_mtd;
 
 	/* initial state */
 	dfu->inited = 0;
 
 	return 0;
+
+out:
+	put_mtd_device(mtd);
+	return ret;
 }

@@ -24,6 +24,20 @@
 	#address-cells = <1>;
 	#size-cells = <1>;
 
+	mtd-slc-test {
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			partition@2000000 {
+				label = "slc-dt";
+				reg = <0x02000000 0x00400000>;
+				slc-mode;
+				read-only;
+			};
+		};
+	};
+
 	aliases {
 		console = &uart0;
 		ethernet0 = "/eth@10002000";

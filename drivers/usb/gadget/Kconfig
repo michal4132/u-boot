@@ -74,6 +74,7 @@ config USB_GADGET_PRODUCT_NUM
 	default 0x1010 if ARCH_SUNXI
 	default 0x110a if ROCKCHIP_RV1108
 	default 0x110b if ROCKCHIP_RV1126
+	default 0x292c if ROCKCHIP_RK3026
 	default 0x300a if ROCKCHIP_RK3066
 	default 0x301a if ROCKCHIP_RK3036
 	default 0x310b if ROCKCHIP_RK3188
@@ -207,6 +208,16 @@ config USB_FUNCTION_ROCKUSB
 	  the rockusb gadget.for more detail about Rockusb protocol, please see
 	  doc/README.rockusb
 
+config USB_FUNCTION_ROCKUSB_MTD
+	bool "Rockusb sequential MTD partition image download"
+	depends on USB_FUNCTION_ROCKUSB && MTD
+	help
+	  Download full-eraseblock images into an explicitly selected writable
+	  MTD partition. Uses one eraseblock buffer, skips existing bad blocks,
+	  verifies ECC readback and exits after the declared image is received.
+	  Erases image blocks, but not unused partition space. Does not create an
+	  FTL or mark new bad blocks. Erase the partition first to replace UBI.
+
 config USB_FUNCTION_SDP
 	bool "Enable USB SDP (Serial Download Protocol)"
 	help
@@ -228,6 +239,8 @@ config USB_FUNCTION_ACM
 	  ACM serial link. This function can be used to create a stdio device to
 	  interoperate with MS-Windows hosts or with the Linux-USB "cdc-acm"
 	  driver.
+	  The console does not wait for a host to connect or read data. Output
+	  is buffered; the oldest text is discarded when the buffer fills.
 
 endif # USB_GADGET_DOWNLOAD
 

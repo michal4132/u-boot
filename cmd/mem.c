@@ -175,6 +175,10 @@ static int do_mem_mw(struct cmd_tbl *cmdtp, int flag, int argc,
 		else
 			*((u8 *)buf) = (u8)writeval;
 		buf += size;
+
+		/* Keep scheduled services running during large memory fills. */
+		if (count && !(count % (64 << 10)))
+			schedule();
 	}
 	unmap_sysmem(start);
 	return 0;

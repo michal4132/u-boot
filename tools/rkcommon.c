@@ -10,6 +10,7 @@
 
 #include "imagetool.h"
 #include <image.h>
+#include <limits.h>
 #include <u-boot/sha256.h>
 #include <rc4.h>
 #include "mkimage.h"
@@ -139,6 +140,7 @@ struct spl_info {
 static struct spl_info spl_infos[] = {
 	{ "px30", "RK33", 0x4000 - 0x1000, false, RK_HEADER_V1 },
 	{ "rk3036", "RK30", 0x1000, false, RK_HEADER_V1 },
+	{ "rk3026", "RK30", 0x1800, true, RK_HEADER_V1 },
 	{ "rk3066", "RK30", 0x8000 - 0x800, true, RK_HEADER_V1 },
 	{ "rk3128", "RK31", 0x1800, false, RK_HEADER_V1 },
 	{ "rk3188", "RK31", 0x8000 - 0x800, true, RK_HEADER_V1 },
@@ -175,10 +177,83 @@ struct spl_params {
 
 static struct spl_params spl_params = { 0 };
 
+static const struct spl_info *usb_info;
+static bool usb_init;
+
 static const unsigned char rc4_key[16] = {
 	124, 78, 3, 4, 85, 5, 9, 7,
 	45, 44, 123, 56, 23, 13, 23, 17
 };
+
+int rkcommon_check_usb_params(struct image_tool_params *params)
+{
+	const char *stage;
+	struct stat sbuf;
+	size_t name_len;
+	uint8_t header[RK_SPL_HDR_SIZE];
+	FILE *input;
+	int i;
+
+	usb_info = NULL;
+	if (params->lflag || params->iflag || params->fflag ||
+	    params->skipcpy || params->xflag || params->bl_len ||
+	    !params->dflag || !params->datafile || !params->imagename)
+		goto invalid;
+
+	stage = strchr(params->imagename, ':');
+	if (!stage || (strcmp(stage + 1, "471") && strcmp(stage + 1, "472")))
+		goto invalid;
+	usb_init = !strcmp(stage + 1, "471");
+	name_len = stage - params->imagename;
+	for (i = 0; i < ARRAY_SIZE(spl_infos); i++) {
+		if (strlen(spl_infos[i].imagename) == name_len &&
+		    !strncmp(params->imagename, spl_infos[i].imagename, name_len)) {
+			usb_info = &spl_infos[i];
+			break;
+		}
+	}
+	if (!usb_info)
+		goto invalid;
+	if (stat(params->datafile, &sbuf) || !S_ISREG(sbuf.st_mode) ||
+	    sbuf.st_size < RK_SPL_HDR_SIZE || sbuf.st_size > INT_MAX - 2) {
+		fprintf(stderr, "ERROR: rkusb requires a regular payload of 4..INT_MAX-2 bytes\n");
+		return EXIT_FAILURE;
+	}
+	/* Leave room for the host's CRC and a short final USB request. */
+	if (sbuf.st_size % 4096 >= 4094 ||
+	    (usb_init && sbuf.st_size + 2 > usb_info->spl_size)) {
+		fprintf(stderr, "ERROR: rkusb payload exceeds SRAM or USB transfer limits\n");
+		return EXIT_FAILURE;
+	}
+	if (usb_init) {
+		input = fopen(params->datafile, "rb");
+		if (!input)
+			return EXIT_FAILURE;
+		i = fread(header, 1, sizeof(header), input);
+		fclose(input);
+		if (i != sizeof(header) ||
+		    (memcmp(header, "\xff\xff\xff\xea", sizeof(header)) &&
+		     memcmp(header, "\x01\x00\x00\x14", sizeof(header)) &&
+		     memcmp(header, usb_info->spl_hdr, sizeof(header)))) {
+			fprintf(stderr, "ERROR: rkusb init header word is not reserved\n");
+			return EXIT_FAILURE;
+		}
+	}
+	return EXIT_SUCCESS;
+
+invalid:
+	fprintf(stderr, "ERROR: rkusb requires -n <soc>:471 or <soc>:472 and one -d payload\n");
+	return EXIT_FAILURE;
+}
+
+void rkcommon_set_usb_header(void *buf, struct stat *sbuf, int ifd,
+			     struct image_tool_params *params)
+{
+	if (usb_init)
+		memcpy(buf, usb_info->spl_hdr, RK_SPL_HDR_SIZE);
+	/* Unlike storage images, USB restarts RC4 only between entire stages. */
+	rc4_encode(buf, params->file_size, rc4_key);
+}
 
 static struct spl_info *rkcommon_get_spl_info(char *imagename)
 {
@@ -212,6 +287,7 @@ static int rkcommon_get_aligned_size(struct image_tool_params *params,
 
 int rkcommon_check_params(struct image_tool_params *params)
 {
+	uint64_t image_size;
 	int i, size;
 
 	/*
@@ -250,6 +326,26 @@ int rkcommon_check_params(struct image_tool_params *params)
 			"Error: SPL image is too large (size %#x than %#x)\n",
 			spl_params.init_size, rkcommon_get_spl_size(params));
 		return EXIT_FAILURE;
+	}
+
+	if (params->bl_len) {
+		/* Keep SRAM SPL unchanged; put transport padding after U-Boot. */
+		if (params->type != IH_TYPE_RKSD ||
+		    rkcommon_get_spl_info(params->imagename)->header_ver != RK_HEADER_V1 ||
+		    !spl_params.boot_file || params->bl_len < RK_SIZE_ALIGN ||
+		    (params->bl_len & (params->bl_len - 1))) {
+			fprintf(stderr, "ERROR: -B requires a v1 rksd init:boot image and a power-of-two alignment >= 0x800\n");
+			return EXIT_FAILURE;
+		}
+		image_size = RK_SPL_HDR_START + (uint64_t)spl_params.init_size +
+			     spl_params.boot_size;
+		image_size = ROUND(image_size, params->bl_len);
+		if (image_size - RK_SPL_HDR_START > UINT16_MAX * RK_BLK_SIZE) {
+			fprintf(stderr, "ERROR: aligned image exceeds v1 header sector count\n");
+			return EXIT_FAILURE;
+		}
+		/* Header lengths and sector RC4 must include the added padding. */
+		spl_params.boot_size = image_size - RK_SPL_HDR_START - spl_params.init_size;
 	}
 
 	return EXIT_SUCCESS;

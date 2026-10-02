@@ -149,10 +149,26 @@ struct nand_ecclayout {
 
 struct module;	/* only needed for owner field in mtd_info */
 
+/* Linux-compatible page pairing description, supplied by the NAND driver. */
+struct mtd_info;
+struct mtd_pairing_info {
+	int pair;
+	int group;
+};
+
+struct mtd_pairing_scheme {
+	int ngroups;
+	int (*get_info)(struct mtd_info *mtd, int wunit,
+			struct mtd_pairing_info *info);
+	int (*get_wunit)(struct mtd_info *mtd,
+			 const struct mtd_pairing_info *info);
+};
+
 struct mtd_info {
 	u_char type;
 	uint32_t flags;
 	uint64_t size;	 // Total size of the MTD
+	const struct mtd_pairing_scheme *pairing;
 
 	/* "Major" erase size for the device. Naive users may take this
 	 * to be the only erase size available, or may use the more detailed

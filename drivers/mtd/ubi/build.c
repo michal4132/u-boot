@@ -877,6 +877,18 @@ int ubi_attach_mtd_dev(struct mtd_info *mtd, int ubi_num,
 	struct ubi_device *ubi;
 	int i, err, ref = 0;
 
+	/*
+	 * UBI does not handle paired-page corruption on raw MLC NAND.
+	 * Linux-compatible SLC-on-MLC partitions use only pairing group zero.
+	 * The MTD registration path verifies that real translation is installed.
+	 * Reject raw MLC before scanning: attaching an empty device can erase it.
+	 */
+	if (mtd->type == MTD_MLCNANDFLASH && !(mtd->flags & MTD_SLC_ON_MLC_EMULATION)) {
+		pr_err("ubi: refuse attaching mtd%d - raw MLC NAND is not supported\n",
+		       mtd->index);
+		return -EINVAL;
+	}
+
 	if (max_beb_per1024 < 0 || max_beb_per1024 > MAX_MTD_UBI_BEB_LIMIT)
 		return -EINVAL;
 

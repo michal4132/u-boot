@@ -1,0 +1,335 @@
+.. SPDX-License-Identifier: GPL-2.0+
+
+Power SD RK3026 NAND and USB boot
+================================
+
+The NAND configuration builds this boot chain::
+
+    BootROM -> NAND SPL in SRAM -> DDR initialization -> BootROM
+            -> NAND U-Boot in DDR -> USB ACM console
+
+The MaskROM USB configuration builds this chain::
+
+    Host uploads SPL (Code471) -> DDR initialization -> return to BootROM
+    Host uploads U-Boot (Code472) -> USB ACM console
+
+Both configurations share standard ARM startup, DDR, metadata/isolation and
+guard code, and produce the same full U-Boot binary. Kconfig selects the entry
+contract at build time. NAND and USB SPLs are not interchangeable.
+The USB defconfig explicitly selects ``ROCKCHIP_RK3026_SPL_USB``. A retained
+download request means "skip this NAND candidate" to the NAND SPL, but means
+"initialize DDR for the next USB download" to the USB SPL. The selector keeps
+these recovery decisions distinct; it does not select different hardware
+initialization sequences.
+
+SPL is part of U-Boot's source and build system, but is a separate executable.
+It preserves the ROM call frame and returns to the selected loader in the ROM.
+It does not load U-Boot itself. There is no TPL, vendor DDR blob, or vendor FTL.
+The generic SPL framework and its storage drivers are deliberately disabled.
+Like RK3036, normal ARM startup calls ``board_init_f()``. Like RK3066,
+SoC-local ``save_boot_params()`` and ``back_to_bootrom()`` hooks preserve
+the ROM caller. RK3026's hooks also save the incoming IRQ/SVC mode and the
+suspended SVC stack/link registers before standard startup uses them.
+Both SPL variants run C in SVC with IRQ/FIQ masked, then restore the ROM's
+original mode, interrupt masks and banked registers. SPSR is untouched;
+arithmetic flags are caller-clobbered, as for a normal C call. The hooks
+use a 52-byte private SRAM context, not the ROM stack or initialized BSS.
+Other entry modes are rejected before startup or DDR access. The shared
+Rockchip header, ARM startup and crt0 are unchanged; no generic CPU-mode
+option or private entry point is needed. Full U-Boot uses normal startup.
+The hooks are linked only into RK3026 SPL, instead of the common Rockchip
+setjmp/longjmp helper. Clock/DDR initialization is common; entry/recovery
+policy and packaging remain profile-specific.
+
+Build
+-----
+
+Use an ARM GCC cross-compiler and GNU binutils. From the source directory::
+
+    ENV_FILE=$(realpath ../../buildroot-generator/board/power-sd-rk3026/uboot.env)
+    rkmake() {
+        make ARCH=arm CROSS_COMPILE=arm-none-eabi- LOCALVERSION= "$@"
+    }
+    for mode in nand usb; do
+        rkmake O=../out/u-boot/"$mode" power_sd_rk3026_"$mode"_defconfig
+        scripts/config --file ../out/u-boot/"$mode"/.config \
+            --enable ENV_USE_DEFAULT_ENV_TEXT_FILE \
+            --set-str ENV_DEFAULT_ENV_TEXT_FILE "$ENV_FILE"
+        rkmake O=../out/u-boot/"$mode" olddefconfig
+        rkmake O=../out/u-boot/"$mode" -j8
+    done
+
+Adjust ``ENV_FILE`` to the absolute path of the Buildroot board environment.
+It supplies the complete default environment, including USB console selection
+and Linux boot policy; do not omit it. This uses U-Boot's standard external
+environment-file support, not a file copied into the U-Boot source tree.
+
+Set ``CROSS_COMPILE`` to the appropriate GNU toolchain prefix; no separate
+``CC``, ``HOSTCC``, ``AR``, ``NM`` or ``LD`` overrides are needed.
+``LOCALVERSION=`` and the defconfigs' disabled ``LOCALVERSION_AUTO`` preserve
+the validated version banner; record the Git commit separately as build
+provenance. Reproducible builds also use::
+
+    export SOURCE_DATE_EPOCH=1790294400
+    export KBUILD_BUILD_TIMESTAMP='2026-09-25 00:00:00 +0000'
+    export KBUILD_BUILD_USER=builder KBUILD_BUILD_HOST=alpine KBUILD_BUILD_VERSION=1
+    export TZ=UTC LC_ALL=C
+
+Set these before building, using the same toolchain to reproduce its output.
+Changing the compiler does not preserve historical image hashes. This port
+lives in this source tree: no workspace patch export/application or source
+overlay is required for either boot configuration.
+
+Both SPL and U-Boot proper use the selected GCC/GNU binutils toolchain.
+SPL retains Thumb mode, size optimization and disabled LTO; its C sources,
+DDR/ROM contracts and SRAM linker layout are unchanged. U-Boot proper retains
+its ARM BSS/relocation-table overlay. Newly built GCC images need their own
+hardware validation; earlier Clang-built images do not qualify them.
+No external source copies or configuration fragments are needed.
+The USB profile packages SPL and full U-Boot for the two ROM downloads.
+
+Outputs in the build directory:
+
+* ``spl/u-boot-spl.bin``: reserved header at ``0x10080800``. Packaging replaces
+  it with RK30; ROM enters at ``0x10080804``, branching to normal ARM startup.
+* ``u-boot.bin``: U-Boot plus its device tree, loaded at ``0x60000000``.
+* NAND ``idbloader.img``: logical ROM header + NAND SPL + full U-Boot,
+  built with the in-tree ``mkimage -n rk3026 -T rksd -B 4000`` rule.
+* USB ``u-boot-rockchip-usb471.bin``: the packaged USB SPL for Code471.
+* USB ``u-boot-rockchip-usb472.bin``: the packaged full U-Boot for Code472.
+
+Binman builds the USB files using ``mkimage -n rk3026:471 -T rkusb`` for
+SPL and ``mkimage -n rk3026:472 -T rkusb`` for full U-Boot. Code471 replaces
+SPL's reserved header with RK30; each stage then receives one continuous
+RC4 pass. File lengths are unchanged: no padding or CRC is appended.
+``rkflashtool`` adds the transfer CRC16. Raw SPL and ``u-boot.bin`` are not
+direct USB transfer files. Neither USB package is a NAND flash image.
+
+``idbloader.img`` is a logical image, not a physical NAND dump. RKMTD and the
+NAND controller driver supply lower-page placement, OOB links and BCH24. The
+build rejects images exceeding the 1 MiB logical boot-slot budget. Do not
+substitute ``u-boot-with-spl.bin`` or ``u-boot-rockchip.bin``. Only the NAND and
+USB board defconfigs are supported; both build SPL and full U-Boot. The old
+vendor-loader and experimental SPL defconfigs have been retired.
+
+The complete NAND image is aligned to 32 sectors (16 KiB), with zero padding
+added after U-Boot before sector encryption. Its ROM header and SHA256 include
+that padding; SPL's SRAM size and the standalone USB binaries are unaffected.
+
+USB RAM boot
+------------
+
+Enter genuine MaskROM mode and close other serial clients. USB ID 2207:292c
+alone does not distinguish MaskROM from a vendor loader or Rockusb gadget.
+From the source workspace, run these commands separately. If Code471 (``l``)
+reports an error or times out, do not send Code472: reset before retrying::
+
+    timeout -k 1s 30s rkflashtool l < out/u-boot/usb/u-boot-rockchip-usb471.bin
+    timeout -k 1s 30s rkflashtool L < out/u-boot/usb/u-boot-rockchip-usb472.bin
+    tio -b 115200 /dev/ttyACM0
+
+Stock ``rkflashtool`` sends the prepared bytes and appends CRC16. It ignores
+transfer errors and uses unbounded USB waits; the external timeout bounds
+each command. A zero exit status does not prove either stage succeeded, so
+chaining commands with ``&&`` cannot guarantee a successful SPL handoff.
+After Code472 (``L``), check ACM even if that command times out: its final
+status can be lost when U-Boot takes over USB. Do not blindly repeat it.
+Confirm a live console with ``version`` before issuing NAND commands. This
+stock-tool upload path has not yet been tested on hardware. There is no
+readiness helper or custom EP0 exchange.
+
+UBI commands
+------------
+
+Both NAND and USB configurations enable the same full U-Boot functionality:
+UBI/UBIFS, MTD, Rockusb/RKMTD bootloader provisioning, Rockusb MTD streaming,
+``bootz`` and ``loady``. There is no separate UBI defconfig or device tree.
+Only the NAND profile generates ``idbloader.img``; SPL does not contain UBI.
+USB package generation checks image sizes; host uploads need the external
+timeout shown above. Neither SPL nor U-Boot arms a watchdog timer.
+
+The board's Micron MT29F32G08CBEDB3W is MLC. UBI must not attach directly to it:
+paired-page programming is not handled by UBI. The UBI core rejects raw MLC
+before attachment can scan or erase it. The common board device tree selects
+SLC-on-MLC emulation using the Micron lower-page mapping and full-page ECC40
+data backend. Existing mirrored standard BBTs are required; missing tables
+are not silently created over vendor data. The ``ubi`` partition covers
+physical blocks 16--2043; blocks 2044--2047 are reserved for BBTs. Its logical
+erase size is 1 MiB, minimum I/O 8192 bytes and capacity 2028 MiB. The first
+32 MiB physical boot prefix retains the boot format and BCH24 handling.
+Use the ``ubi`` partition for data access: direct writes to the ``nand0`` master
+bypass SLC translation and read-only partition protection. RKMTD's boot-slot
+start likewise does not restrict direct master writes or erases.
+As with the generic NAND writer, direct ``mtd_write()``/``mtd_write_oob()``
+callers must check bad and BBT-reserved blocks themselves; the controller does
+not enforce those checks during a page transfer. Normal erase operations use
+the NAND core's bad-block checks, which an explicit scrub bypasses.
+There is no automatic UBI attachment, formatting or environment-in-UBI.
+
+Buildroot's ``board/power-sd-rk3026/uboot.env`` supplies the default environment
+for both profiles through the external-file configuration above. Buildroot
+does not build these U-Boot profiles; its board directory owns their boot
+policy. Rebuild and install U-Boot after editing the file.
+``boot`` loads the FIT from UBI volume ``boot`` and passes the
+``bootargs`` environment variable to Linux; the packaged DTB does not supply
+the root filesystem or console arguments. New images therefore need this
+U-Boot environment. On an older installed U-Boot, set it manually before
+booting::
+
+    setenv bootvol boot
+    setenv bootargs 'console=ttyGS0,115200 loglevel=5 clk_ignore_unused cpuidle.off=1 panic=0 g_serial.use_acm=1 ubi.mtd=rk3026-ubi root=ubi0:rootfs rootfstype=ubifs rw'
+    boot
+
+The volume name must match the provisioned layout: an existing ``boot_a``
+volume is not renamed by updating U-Boot; use ``setenv bootvol boot_a`` for it.
+
+Bootloader provisioning
+-----------------------
+
+Both native configurations enable the same generic ``rkmtd`` and ``rockusb``
+commands in full U-Boot. There is no recovery-only binary. Starting from fresh
+MaskROM, the two-stage USB boot chain above loads everything into RAM; no existing
+NAND loader is required. Once at the ACM console::
+
+    rkmtd bind boot
+    rkmtd info boot
+
+    rockusb 0 rkmtd 0
+
+``rockusb`` suspends ACM on the shared USB controller and enumerates as
+2207:292c. The virtual GPT partition is named ``loader1``. On the host::
+
+    rkdeveloptool wlx loader1 out/u-boot/nand/idbloader.img
+
+Here the path is relative to the source workspace; use your actual build path.
+Numeric ``rkdeveloptool wl 64 <image>`` is also supported. With a 512-sector
+image, stock ``rkflashtool w 64 512 < <image>`` uses the same mapping, but its
+named-partition syntax does not understand GPT. Always use the generated
+image's actual size; do not append bytes beyond its declared ROM length.
+See :doc:`rkmtd` for the transaction rules. No ``rkmtd arm`` step is required.
+The bootloader uses one contiguous physical slot, blocks 2--5. Only the blocks
+needed by the image are erased/programmed. A larger-than-256-KiB image replaces
+the old copy in block 3; there is no independent backup within this slot.
+The commands do not erase the chip or create a vendor FTL or UBI volume.
+
+Physical layout (end addresses exclusive):
+
+========================= ============ ===================================
+Physical byte range       Eraseblocks  Use
+========================= ============ ===================================
+0x00000000--0x00400000     0--1         Preserved parameter/reserved area
+0x00400000--0x00c00000     2--5         One bootloader slot, 1 MiB logical
+0x00c00000--0x02000000     6--15        Reserved, not written by RKMTD
+0x02000000--0xff800000     16--2043     SLC-on-MLC UBI partition
+0xff800000--0x100000000    2044--2047   Reserved for mirrored NAND BBTs
+========================= ============ ===================================
+
+Each 2 MiB physical eraseblock contributes 128 selected lower pages with
+2 KiB boot payload each, hence 256 KiB logical capacity per block. The slot's
+8 MiB physical reservation is not 8 MiB of image capacity. BootROM header,
+SPL, U-Boot and alignment padding together must fit in 1 MiB. This layout
+does not resize or format the data area. Bad required blocks stop flashing
+before erase; there is no implicit relocation or power-loss rollback.
+
+NAND/UBI and Rockusb operations do not require or feed a watchdog. There is no
+board-specific 120-second storage-session deadline. Normal NAND controller
+timeouts, bad-block checks and ECC verification remain in force.
+
+Earlier images passed aligned, named rkdeveloptool flashing, ECC verification
+and matching host readback. The 448 KiB contiguous-slot image also passed
+programming across blocks 2--3 and cold NAND boot. These are historical results,
+not hardware qualification of the current SPL; maximum-size 1 MiB programming
+and blank-chip provisioning have not been qualified. An earlier erase-address bug
+may have affected block 512; fixing that bug does not assess or undo its effects.
+Factory-bad blocks and marker-read errors remain rejected. First/second/last
+physical spare markers must all be erased. Boot metadata is not an MTD bad-block
+marker: the original vendor header uses both protected words, and continuation
+blocks start with payload/link metadata. Damaged headers remain replaceable;
+ECC and exact metadata verification of the newly written image are mandatory.
+
+Runtime contract
+----------------
+
+Both SPL profiles use the same SRAM linker layout: ROM context at
+``0x10081da0`` and stack/global data at ``0x10081e00``--``0x10082000``.
+Standard global data is allocated from the top. Temporary initialization state
+uses the stack; there are no diagnostic report structures or status/workspace
+sections. The former status area at ``0x10081d80`` is unused, preserving the
+existing image limit and ROM context/stack addresses.
+The image region starts at ``0x10080800``
+and spans ``0x1580`` bytes, including room for the two-byte USB CRC; the maximum
+word-aligned binary is 5500 bytes. The linker checks these bounds; generic BSS
+is forbidden. SPL returns ordinary initialization results; no nonce, readiness
+record or diagnostic phase counter is published. Offline models track progress
+from MMIO operations and verify the actual ROM handoff.
+The NAND profile accepts cold entry or an explicit one-shot warm request
+(GRF OS4 ``0x57424f54``) in the supported CPU context. It rejects the retained
+download request without clearing it: BootROM can try another NAND candidate.
+
+One USB SPL accepts both fresh entry and the checked retained MaskROM state
+after explicit MaskROM reset: GRF OS1 ``0x6a51``, OS3 ``0x13247865`` and OS4
+``0xef08a53c``. It preserves the geometry marker but always resets and retrains
+DDR. Other retained requests, partial markers
+and NAND's ``WBOT`` request are rejected. A warm reset is not fresh entry;
+both routes still require the supported IRQ/SVC context.
+USB BootROM ignores SPL's return value. SPL therefore returns only after
+successful initialization; any actual CPU/context, clock, DDR, RAM sanity or
+bus-release failure halts in SRAM with IRQ/FIQ masked. A failed SPL cannot
+complete the final Code471 status stage; the host must bound its wait and stop.
+The ROM ACK still acknowledges a transfer, not an independent DDR test.
+Only the final Code472 status may be inconclusive because its jump does not
+return; verify U-Boot through the ACM console.
+
+There is no automatic watchdog recovery, deliberate CPU fault or reset on
+failure. Manual reset or power-cycle recovery is required. NAND initialization
+failures also halt instead of letting ROM try another boot copy. An explicit
+retained MaskROM request is different: NAND SPL returns the skip status and
+preserves the request across ROM candidates, even with incomplete geometry.
+
+Common SRAM initialization
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Both profiles run the same hardware initialization, with no LR/r9, incoming
+frequency or retained DDR-register fingerprint used to select a sequence:
+
+* Hold CPU1 and PL330 in reset, check inactive cache/coherency state, and
+  request PERI/VIO/VPU/GPU idle with bounded acknowledgement polling.
+* Assert DDR controller/PHY reset and establish the required gates and mux.
+* Select the oscillator before programming APLL/GPLL; update the ROM's delay
+  calibration to 24 MHz, wait for both PLLs to lock, select their configured
+  clocks and update calibration to 192 MHz. CPLL and USB controls are untouched.
+* Program DPLL while DDR is held reset, then perform controller/PHY setup,
+  fixed two-rank board training, address mapping and the small RAM sanity test.
+* Publish cold geometry only after the RAM check and release the idle requests.
+
+Only owned control bits are changed or checked in shared clock/reset registers.
+Previously initialized DDR is discarded, not resumed. The caller must execute
+from SRAM with caches/MMU off and a valid BootROM delay context; this is not an
+entry point callable from running Linux or relocated U-Boot. Entry/recovery
+requests are still validated separately before hardware initialization.
+
+The pre-cleanup common-init, helperless USB image passed both cold and warm
+hardware boot on October 1, 2026, using identical SPL and U-Boot binaries.
+Those tests confirmed the live ACM console and disabled watchdog without NAND
+writes. The subsequent removal of SPL diagnostics needs its own hardware
+validation; neither those USB runs nor older NAND runs qualify the current
+NAND SPL. Initialization-failure halting has offline model coverage only.
+
+Watchdog and runtime limits
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+SPL and full U-Boot stop an inherited watchdog using its peripheral reset
+(``SRST_WDT=86``), rather than just clearing its potentially write-once enable
+bit. They never arm a background timer. U-Boot stays at the prompt or in
+Rockusb indefinitely. The explicit ``reset`` command still uses the watchdog
+as a hardware reset mechanism and enters MaskROM; it is not another NAND boot.
+There are no retained bring-up trace hooks in generic ARM/USB/Linux startup.
+Linux's independently configured watchdog service is unaffected.
+
+Only the lower 256 MiB is exposed to U-Boot, with D-cache disabled. Full-page NAND
+updates and UBI attachment/volume creation have hardware evidence; booting a
+persistent UBIFS root remains future work. The ROM supplies NAND access
+for NAND boot. The earlier board validation covers cold NAND power-on, one-shot warm NAND
+boot and fresh MaskROM USB boot, with native console and watchdog recovery.
+It does not qualify arbitrary warm USB boot, all boot copies, full-memory
+stability or a UBI root.

@@ -565,6 +565,11 @@ static struct mtd_info *allocate_partition(struct mtd_info *master,
 {
 	struct mtd_info *slave;
 	char *name;
+	int ret;
+
+	/* Nested emulation would mix physical and logical partition offsets. */
+	if (master->flags & MTD_SLC_ON_MLC_EMULATION)
+		return ERR_PTR(-EINVAL);
 
 	/* allocate the partition structure */
 	slave = kzalloc(sizeof(*slave), GFP_KERNEL);
@@ -579,7 +584,7 @@ static struct mtd_info *allocate_partition(struct mtd_info *master,
 
 	/* set up the MTD object for this partition */
 	slave->type = master->type;
-	slave->flags = master->flags & ~part->mask_flags;
+	slave->flags = (master->flags & ~part->mask_flags) | part->add_flags;
 	slave->size = part->size;
 	slave->writesize = master->writesize;
 	slave->writebufsize = master->writebufsize;
@@ -687,6 +692,13 @@ static struct mtd_info *allocate_partition(struct mtd_info *master,
 	}
 	if (slave->size == MTDPART_SIZ_FULL)
 		slave->size = master->size - slave->offset;
+	/* Never silently truncate or disable an invalid emulated partition. */
+	if ((slave->flags & MTD_SLC_ON_MLC_EMULATION) &&
+	    (slave->offset >= master->size ||
+	     slave->size > master->size - slave->offset)) {
+		free_partition(slave);
+		return ERR_PTR(-EINVAL);
+	}
 
 	debug("0x%012llx-0x%012llx : \"%s\"\n", (unsigned long long)slave->offset,
 		(unsigned long long)(slave->offset + slave->size), slave->name);
@@ -750,12 +762,24 @@ static struct mtd_info *allocate_partition(struct mtd_info *master,
 	slave->ecc_step_size = master->ecc_step_size;
 	slave->ecc_strength = master->ecc_strength;
 	slave->bitflip_threshold = master->bitflip_threshold;
+	if (slave->flags & MTD_SLC_ON_MLC_EMULATION) {
+		ret = mtd_slc_init(slave);
+		if (ret) {
+			free_partition(slave);
+			return ERR_PTR(ret);
+		}
+	}
 
 	if (master->_block_isbad) {
 		uint64_t offs = 0;
 
 		while (offs < slave->size) {
-			if (mtd_block_isbad(master, offs + slave->offset))
+			ret = slave->_block_isbad(slave, offs);
+			if (ret < 0 && (slave->flags & MTD_SLC_ON_MLC_EMULATION)) {
+				free_partition(slave);
+				return ERR_PTR(ret);
+			}
+			if (ret)
 				slave->ecc_stats.badblocks++;
 			offs += slave->erasesize;
 		}
@@ -860,7 +884,7 @@ int add_mtd_partitions(struct mtd_info *master,
 {
 	struct mtd_info *slave;
 	uint64_t cur_offset = 0;
-	int i;
+	int i, ret;
 
 	debug("Creating %d MTD partitions on \"%s\":\n", nbparts, master->name);
 
@@ -869,13 +893,18 @@ int add_mtd_partitions(struct mtd_info *master,
 		if (IS_ERR(slave))
 			return PTR_ERR(slave);
 
+		ret = add_mtd_device(slave);
+		if (ret) {
+			free_partition(slave);
+			return ret;
+		}
 		mutex_lock(&mtd_partitions_mutex);
 		list_add_tail(&slave->node, &master->partitions);
 		mutex_unlock(&mtd_partitions_mutex);
 
-		add_mtd_device(slave);
-
 		cur_offset = slave->offset + slave->size;
+		if (slave->flags & MTD_SLC_ON_MLC_EMULATION)
+			cur_offset = slave->offset + slave->size * master->pairing->ngroups;
 	}
 
 	return 0;
@@ -885,15 +914,16 @@ int add_mtd_partitions(struct mtd_info *master,
 int add_mtd_partitions_of(struct mtd_info *master)
 {
 	ofnode parts, child;
-	int i = 0;
+	int i = 0, ret;
 
 	if (!master->dev && !ofnode_valid(master->flash_node))
 		return 0;
 
-	if (master->dev)
-		parts = ofnode_find_subnode(mtd_get_ofnode(master), "partitions");
-	else
+	/* Raw NAND describes partitions on the chip, not its controller node. */
+	if (ofnode_valid(master->flash_node))
 		parts = ofnode_find_subnode(master->flash_node, "partitions");
+	else
+		parts = ofnode_find_subnode(mtd_get_ofnode(master), "partitions");
 
 	if (!ofnode_valid(parts) || !ofnode_is_enabled(parts) ||
 	    !ofnode_device_is_compatible(parts, "fixed-partitions"))
@@ -931,6 +961,8 @@ int add_mtd_partitions_of(struct mtd_info *master)
 			part.mask_flags |= MTD_WRITEABLE;
 		if (ofnode_read_bool(child, "lock"))
 			part.mask_flags |= MTD_POWERUP_LOCK;
+		if (ofnode_read_bool(child, "slc-mode"))
+			part.add_flags |= MTD_SLC_ON_MLC_EMULATION;
 
 		part.offset = offset;
 		part.size = size;
@@ -940,11 +972,15 @@ int add_mtd_partitions_of(struct mtd_info *master)
 		if (IS_ERR(slave))
 			return PTR_ERR(slave);
 
+		ret = add_mtd_device(slave);
+		if (ret) {
+			free_partition(slave);
+			return ret;
+		}
 		mutex_lock(&mtd_partitions_mutex);
 		list_add_tail(&slave->node, &master->partitions);
 		mutex_unlock(&mtd_partitions_mutex);
 
-		add_mtd_device(slave);
 	}
 
 	return 0;

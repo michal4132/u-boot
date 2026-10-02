@@ -104,6 +104,19 @@ dfu <USB_controller> [<interface> <dev>] [<timeout>]
     the DFU operation will be aborted automatically after <timeout>
     seconds of waiting for the remote to initiate a DFU session.
 
+When a USB ACM console is active (``CONFIG_USB_FUNCTION_ACM``), the USB DFU
+command temporarily disconnects it before starting DFU. ACM stays suspended
+across DFU entity reinitialization and is restored after DFU exits, including
+setup and transfer errors. ``list`` and TFTP operations do not disconnect ACM.
+An explicit DFU reset request retains the controller's existing reset behavior;
+it does not wait for the console to reconnect before resetting the board.
+
+The suspended ACM console cannot accept Ctrl-C. Use a host DFU detach, another
+console, or a configured DFU timeout to exit. When ACM returns, wait for the
+host to configure the USB device and reopen its serial port; the device name
+may change. No automatic board reset or watchdog recovery is added by this
+handoff.
+
 The possible values of <interface> are (with <USB controller> = 0 in the dfu
 command example)
 
@@ -278,6 +291,18 @@ mtd
     * <name> raw <offset> <size>  for raw access to mtd device
     * <name> part <part_id>       for raw access to partition
     * <name> partubi <part_id>    for raw access to ubi partition
+
+    ``part`` and ``partubi`` access the selected MTD partition through its
+    own read, write and erase operations. Offsets within the transfer are
+    partition-relative; capacity, erase size and permissions come from that
+    partition, not its parent device. Any storage-layer address translation
+    remains transparent to DFU. ``raw`` retains offsets relative to the
+    explicitly named MTD device.
+
+    ``partubi`` writes a whole UBI image and erases the unused partition tail,
+    skipping known bad blocks. It does not update an individual UBI volume.
+    Detach UBI from the target before provisioning it through DFU. NAND images
+    must contain complete pages and use the target's exposed erase geometry.
 
     with
 

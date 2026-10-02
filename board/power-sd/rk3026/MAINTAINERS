@@ -1,0 +1,11 @@
+POWER SD RK3026 TABLET
+M:	Michal
+S:	Maintained
+F:	arch/arm/dts/rk3026-power-sd.dts
+F:	arch/arm/dts/rk3026-binman.dts
+F:	arch/arm/mach-rockchip/rk3026/
+F:	board/power-sd/rk3026/
+F:	configs/power_sd_rk3026_nand_defconfig
+F:	configs/power_sd_rk3026_usb_defconfig
+F:	include/configs/rk3026-power-sd.h
+F:	doc/board/rockchip/rk3026.rst

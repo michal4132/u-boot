@@ -164,6 +164,10 @@ struct rk_nfc_nand_chip {
 	u16 metadata_size;
 	u32 boot_ecc;
 	u32 timing;
+	u8 read_retry_modes;
+	bool data_bbt_ready;
+	struct nand_bbt_descr bbt_td;
+	struct nand_bbt_descr bbt_md;
 
 	u8 nsels;
 	u8 sels[0];
@@ -183,6 +187,7 @@ struct rk_nfc {
 	u32 band_offset;
 	u32 cur_ecc;
 	u32 cur_timing;
+	bool rk3026;
 
 	u8 *page_buf;
 	u32 *oob_buf;
@@ -329,7 +334,7 @@ static void rk_nfc_read_buf(struct mtd_info *mtd, uint8_t *buf, int len)
 	bank_base = nfc->regs + nfc->band_offset + BANK_DATA;
 
 	for (i = 0; i < len; i++)
-		buf[i] = readl(bank_base);
+		buf[i] = nfc->rk3026 ? readb(bank_base) : readl(bank_base);
 }
 
 static void rk_nfc_write_buf(struct mtd_info *mtd, const uint8_t *buf, int len)
@@ -341,8 +346,12 @@ static void rk_nfc_write_buf(struct mtd_info *mtd, const uint8_t *buf, int len)
 
 	bank_base = nfc->regs + nfc->band_offset + BANK_DATA;
 
-	for (i = 0; i < len; i++)
-		writel(buf[i], bank_base);
+	for (i = 0; i < len; i++) {
+		if (nfc->rk3026)
+			writeb(buf[i], bank_base);
+		else
+			writel(buf[i], bank_base);
+	}
 }
 
 static void rk_nfc_cmd(struct mtd_info *mtd, int dat, unsigned int ctrl)
@@ -361,8 +370,12 @@ static void rk_nfc_cmd(struct mtd_info *mtd, int dat, unsigned int ctrl)
 		chip->IO_ADDR_W = bank_base;
 	}
 
-	if (dat != NAND_CMD_NONE)
-		writel(dat & 0xFF, chip->IO_ADDR_W);
+	if (dat != NAND_CMD_NONE) {
+		if (nfc->rk3026)
+			writeb(dat, chip->IO_ADDR_W);
+		else
+			writel(dat & 0xFF, chip->IO_ADDR_W);
+	}
 }
 
 static uint8_t rockchip_nand_read_byte(struct mtd_info *mtd)
@@ -438,6 +451,10 @@ static int rk_nfc_write_page_raw(struct mtd_info *mtd,
 	struct rk_nfc *nfc = nand_get_controller_data(chip);
 	struct nand_ecc_ctrl *ecc = &chip->ecc;
 	int i, pages_per_blk;
+
+	/* RK3026 boot and data programming both require ECC. */
+	if (nfc->rk3026)
+		return -EOPNOTSUPP;
 
 	pages_per_blk = mtd->erasesize / mtd->writesize;
 	if ((chip->options & NAND_IS_BOOT_MEDIUM) &&
@@ -528,7 +545,9 @@ static int rk_nfc_write_page_hwecc(struct mtd_info *mtd,
 	u32 tmp;
 	u8 *oob;
 
-	nand_prog_page_begin_op(chip, page, 0, NULL, 0);
+	ret = nand_prog_page_begin_op(chip, page, 0, NULL, 0);
+	if (ret)
+		return ret;
 
 	if (buf)
 		memcpy(nfc->page_buf, buf, mtd->writesize);
@@ -564,6 +583,9 @@ static int rk_nfc_write_page_hwecc(struct mtd_info *mtd,
 	if ((page < (pages_per_blk * rknand->boot_blks)) &&
 	    (chip->options & NAND_IS_BOOT_MEDIUM)) {
 		boot_rom_mode = 1;
+		/* The DMA spare stride follows the active BCH mode, not the MTD default. */
+		oob_step = DIV_ROUND_UP(rknand->boot_ecc * 14, 8) > 60 ?
+			   NFC_MAX_OOB_PER_STEP : NFC_MIN_OOB_PER_STEP;
 		if (rknand->boot_ecc != ecc->strength)
 			rk_nfc_hw_ecc_setup(chip, rknand->boot_ecc);
 	}
@@ -611,6 +633,11 @@ static int rk_nfc_write_page_hwecc(struct mtd_info *mtd,
 static int rk_nfc_write_oob(struct mtd_info *mtd,
 			    struct nand_chip *chip, int page)
 {
+	struct rk_nfc *nfc = nand_get_controller_data(chip);
+
+	if (nfc->rk3026)
+		return -EPERM;
+
 	return rk_nfc_write_page_hwecc(mtd, chip, NULL, 1, page);
 }
 
@@ -623,7 +650,11 @@ static int rk_nfc_read_page_raw(struct mtd_info *mtd,
 	struct rk_nfc_nand_chip *rknand = rk_nfc_to_rknand(chip);
 	struct rk_nfc *nfc = nand_get_controller_data(chip);
 	struct nand_ecc_ctrl *ecc = &chip->ecc;
-	int i, pages_per_blk;
+	unsigned int used = ecc->steps * (ecc->bytes + NFC_SYS_DATA_SIZE);
+	int i, pages_per_blk, ret;
+
+	if (used > mtd->oobsize || mtd->writesize + mtd->oobsize > NFC_MAX_PAGE_SIZE)
+		return -EINVAL;
 
 	pages_per_blk = mtd->erasesize / mtd->writesize;
 	if ((chip->options & NAND_IS_BOOT_MEDIUM) &&
@@ -636,7 +667,9 @@ static int rk_nfc_read_page_raw(struct mtd_info *mtd,
 		return -EIO;
 	}
 
-	nand_read_page_op(chip, page, 0, NULL, 0);
+	ret = nand_read_page_op(chip, page, 0, NULL, 0);
+	if (ret)
+		return ret;
 	rk_nfc_read_buf(mtd, nfc->page_buf, mtd->writesize + mtd->oobsize);
 	for (i = 0; i < ecc->steps; i++) {
 		/*
@@ -666,15 +699,16 @@ static int rk_nfc_read_page_raw(struct mtd_info *mtd,
 			       rk_nfc_data_ptr(chip, i),
 			       ecc->size);
 	}
+	if (nfc->rk3026)
+		memcpy(chip->oob_poi + used, nfc->page_buf + mtd->writesize + used,
+		       mtd->oobsize - used);
 
 	return 0;
 }
 
-static int rk_nfc_read_page_hwecc(struct mtd_info *mtd,
-				  struct nand_chip *chip,
-				  u8 *buf,
-				  int oob_required,
-				  int page)
+static int rk_nfc_read_page_hwecc_once(struct mtd_info *mtd,
+				       struct nand_chip *chip, u8 *buf,
+				       int page, bool copy)
 {
 	struct rk_nfc *nfc = nand_get_controller_data(chip);
 	struct rk_nfc_nand_chip *rknand = rk_nfc_to_rknand(chip);
@@ -687,15 +721,22 @@ static int rk_nfc_read_page_hwecc(struct mtd_info *mtd,
 	int max_bitflips = 0, bch_st, ecc_fail = 0;
 	u8 *oob;
 	u32 tmp;
+	int steps = ecc->steps;
+	bool boot_page = nfc->rk3026 && nfc->selected_bank == 0 &&
+			 page < pages_per_blk * rknand->boot_blks;
 
-	nand_read_page_op(chip, page, 0, NULL, 0);
+	if (nfc->rk3026 && copy)
+		memset(chip->oob_poi, 0xff, mtd->oobsize);
+	if (boot_page) {
+		steps = 2;
+		/* Only 2 KiB plus metadata is transferred; pad the rest in RAM. */
+		memset(nfc->page_buf, 0xff, mtd->writesize);
+	}
 
-	dma_data = dma_map_single(nfc->page_buf,
-				  mtd->writesize,
-				  DMA_FROM_DEVICE);
-	dma_oob = dma_map_single(nfc->oob_buf,
-				 ecc->steps * oob_step,
-				 DMA_FROM_DEVICE);
+	/* No raw pre-read: it can interfere with V6 automatic BCH correction. */
+	ret = nand_read_page_op(chip, page, 0, NULL, 0);
+	if (ret)
+		return ret;
 
 	/*
 	 * The first blocks (4, 8 or 16 depending on the device)
@@ -705,26 +746,25 @@ static int rk_nfc_read_page_hwecc(struct mtd_info *mtd,
 	if ((page < (pages_per_blk * rknand->boot_blks)) &&
 	    (chip->options & NAND_IS_BOOT_MEDIUM)) {
 		boot_rom_mode = 1;
+		oob_step = DIV_ROUND_UP(rknand->boot_ecc * 14, 8) > 60 ?
+			   NFC_MAX_OOB_PER_STEP : NFC_MIN_OOB_PER_STEP;
 		if (rknand->boot_ecc != ecc->strength)
 			rk_nfc_hw_ecc_setup(chip, rknand->boot_ecc);
 	}
 
-	rk_nfc_xfer_start(nfc, NFC_READ, ecc->steps, dma_data,
-			  dma_oob);
+	dma_data = dma_map_single(nfc->page_buf, mtd->writesize, DMA_FROM_DEVICE);
+	dma_oob = dma_map_single(nfc->oob_buf, ecc->steps * oob_step, DMA_FROM_DEVICE);
+	rk_nfc_xfer_start(nfc, NFC_READ, steps, dma_data, dma_oob);
 	ret = rk_nfc_wait_for_xfer_done(nfc);
-
-	dma_unmap_single(dma_data, mtd->writesize,
-			 DMA_FROM_DEVICE);
-	dma_unmap_single(dma_oob, ecc->steps * oob_step,
-			 DMA_FROM_DEVICE);
+	dma_unmap_single(dma_data, mtd->writesize, DMA_FROM_DEVICE);
+	dma_unmap_single(dma_oob, ecc->steps * oob_step, DMA_FROM_DEVICE);
 
 	if (ret) {
-		ret = -ETIMEDOUT;
-		dev_err(nfc->dev, "read: wait transfer done timeout.\n");
+		dev_err(nfc->dev, "read: transfer failed: %d\n", ret);
 		goto timeout_err;
 	}
 
-	for (i = 0; i < ecc->steps; i++) {
+	for (i = 0; copy && i < steps; i++) {
 		if (!i)
 			oob = chip->oob_poi + (ecc->steps - 1) * NFC_SYS_DATA_SIZE;
 		else
@@ -741,7 +781,7 @@ static int rk_nfc_read_page_hwecc(struct mtd_info *mtd,
 		*oob++ = (u8)(tmp >> 24);
 	}
 
-	for (i = 0; i < (ecc->steps / 2); i++) {
+	for (i = 0; i < (steps / 2); i++) {
 		bch_st = readl_relaxed(nfc->regs +
 				       nfc->cfg->bch_st_off + i * 4);
 		if (bch_st & BIT(nfc->cfg->ecc0.err_flag_bit) ||
@@ -759,7 +799,7 @@ static int rk_nfc_read_page_hwecc(struct mtd_info *mtd,
 		}
 	}
 
-	if (buf)
+	if (copy && buf)
 		memcpy(buf, nfc->page_buf, mtd->writesize);
 
 timeout_err:
@@ -769,18 +809,177 @@ timeout_err:
 	if (ret)
 		return ret;
 
-	if (ecc_fail) {
+	if (ecc_fail)
+		return -EBADMSG;
+
+	return max_bitflips;
+}
+
+/* Captured Micron loader: EF, one address cycle (89), mode/0/0/0. */
+static int rk3026_set_read_retry(struct mtd_info *mtd, struct nand_chip *chip,
+				 u8 mode)
+{
+	struct rk_nfc *nfc = nand_get_controller_data(chip);
+	struct rk_nfc_nand_chip *rknand = rk_nfc_to_rknand(chip);
+	u8 params[ONFI_SUBFEATURE_PARAM_LEN] = { mode };
+	int ret;
+
+	if (!nfc->rk3026 || nfc->selected_bank != 0 ||
+	    rknand->read_retry_modes != 7 || mode > 7)
+		return -EOPNOTSUPP;
+	ret = rk_nfc_wait_ioready(nfc);
+	if (ret)
+		return ret;
+	/* nand_command_lp() in this tree would emit two column address bytes. */
+	chip->cmd_ctrl(mtd, NAND_CMD_SET_FEATURES,
+		       NAND_NCE | NAND_CLE | NAND_CTRL_CHANGE);
+	chip->cmd_ctrl(mtd, ONFI_FEATURE_ADDR_READ_RETRY,
+		       NAND_NCE | NAND_ALE | NAND_CTRL_CHANGE);
+	chip->cmd_ctrl(mtd, NAND_CMD_NONE, NAND_NCE | NAND_CTRL_CHANGE);
+	/* Conservative address-to-data and write-to-busy settling delays. */
+	udelay(1);
+	chip->write_buf(mtd, params, sizeof(params));
+	udelay(1);
+	return rk_nfc_wait_ioready(nfc);
+}
+
+/*
+ * Only after failed BCH reads and mode-0 restoration. An erased page has no
+ * programmed BCH parity. Check physical data, protected metadata AND parity,
+ * never just an all-FF payload. This does not run on boot pages.
+ */
+static int rk3026_read_erased_page(struct mtd_info *mtd, struct nand_chip *chip,
+				 u8 *buf, int page)
+{
+	struct rk_nfc *nfc = nand_get_controller_data(chip);
+	struct nand_ecc_ctrl *ecc = &chip->ecc;
+	unsigned int used = ecc->steps * rk_nfc_data_len(chip);
+	unsigned int length = mtd->writesize + mtd->oobsize;
+	int i, ret, total = 0, maximum = 0;
+
+	if (used > length || length > NFC_MAX_PAGE_SIZE)
+		return -EINVAL;
+	ret = nand_read_page_op(chip, page, 0, nfc->page_buf, length);
+	if (ret)
+		return ret;
+	for (i = 0; i < ecc->steps; i++) {
+		u8 *oob = rk_nfc_oob_ptr(chip, i);
+
+		ret = nand_check_erased_ecc_chunk(rk_nfc_data_ptr(chip, i), ecc->size,
+						oob + NFC_SYS_DATA_SIZE, ecc->bytes,
+						oob, NFC_SYS_DATA_SIZE, ecc->strength);
+		if (ret < 0)
+			return ret;
+		total += ret;
+		maximum = max(maximum, ret);
+	}
+	/* Preserve evidence of non-erased spare-tail metadata too. */
+	ret = nand_check_erased_ecc_chunk(nfc->page_buf + used, length - used,
+					NULL, 0, NULL, 0, ecc->strength);
+	if (ret < 0)
+		return ret;
+	total += ret;
+	maximum = max(maximum, ret);
+	if (buf)
+		memset(buf, 0xff, mtd->writesize);
+	memset(chip->oob_poi, 0xff, mtd->oobsize);
+	mtd->ecc_stats.corrected += total;
+	return maximum;
+}
+
+static int rk_nfc_read_page_hwecc(struct mtd_info *mtd,
+				  struct nand_chip *chip,
+				  u8 *buf,
+				  int oob_required,
+				  int page)
+{
+	struct rk_nfc *nfc = nand_get_controller_data(chip);
+	struct rk_nfc_nand_chip *rknand = rk_nfc_to_rknand(chip);
+	struct mtd_ecc_stats before = mtd->ecc_stats, saved = before;
+	bool boot_page = nfc->rk3026 && nfc->selected_bank == 0 &&
+			 page < rknand->boot_blks * (mtd->erasesize / mtd->writesize);
+	bool data_page = nfc->rk3026 && nfc->selected_bank == 0 && !boot_page &&
+			 chip->ecc.strength == 40;
+	int ret, restore, accepted = -EBADMSG;
+	u32 mode, threshold = (boot_page ? rknand->boot_ecc : chip->ecc.strength) * 3 / 4;
+
+	ret = rk_nfc_read_page_hwecc_once(mtd, chip, buf, page, true);
+	if (ret != -EBADMSG)
+		return ret;
+	if (!boot_page && !data_page) {
+		/* Other controllers/pages keep the NAND core's existing retry policy. */
 		dev_err(nfc->dev, "read page: %x ecc error!\n", page);
 		return 0;
 	}
+	if (!rknand->read_retry_modes)
+		return ret;
 
-	return max_bitflips;
+	/*
+	 * Match the captured loader's 1..7 search, entered only after ECC failure.
+	 * Retain the first decoded data/OOB while subsequent reads check whether
+	 * correction drops below 3/4 strength. Boot pages have no erased shortcut.
+	 */
+	for (mode = 1; mode <= rknand->read_retry_modes; mode++) {
+		mtd->ecc_stats.failed = before.failed;
+		mtd->ecc_stats.corrected = before.corrected;
+		ret = rk3026_set_read_retry(mtd, chip, mode);
+		if (ret)
+			break;
+		ret = rk_nfc_read_page_hwecc_once(mtd, chip, buf, page, accepted < 0);
+		if (ret < 0 && ret != -EBADMSG)
+			break;
+		if (ret >= 0) {
+			if (accepted < 0) {
+				accepted = ret;
+				saved = mtd->ecc_stats;
+			}
+			if (ret < threshold)
+				break;
+		}
+	}
+	/* Even a failed feature write may have changed the NAND's volatile mode. */
+	restore = rk3026_set_read_retry(mtd, chip, 0);
+	if (accepted >= 0) {
+		mtd->ecc_stats.failed = saved.failed;
+		mtd->ecc_stats.corrected = saved.corrected;
+	}
+	if (restore) {
+		dev_err(nfc->dev, "read retry: default-mode restore failed: %d\n", restore);
+		return restore;
+	}
+	if (ret < 0 && ret != -EBADMSG)
+		return ret;
+	if (accepted >= 0)
+		/* Report the retained data's correction count, not vendor status 0x100. */
+		return accepted;
+	if (data_page) {
+		u32 failed = mtd->ecc_stats.failed;
+
+		mtd->ecc_stats = before;
+		ret = rk3026_read_erased_page(mtd, chip, buf, page);
+		if (ret >= 0)
+			return ret;
+		mtd->ecc_stats.failed = failed;
+		if (ret != -EBADMSG)
+			return ret;
+	}
+	dev_err(nfc->dev, "read page: %x ecc error after %u retry modes!\n",
+		page, rknand->read_retry_modes);
+	return -EBADMSG;
 }
 
 static int rk_nfc_read_oob(struct mtd_info *mtd,
 			   struct nand_chip *chip, int page)
 {
-	return rk_nfc_read_page_hwecc(mtd, chip, NULL, 1, page);
+	unsigned int failed = mtd->ecc_stats.failed;
+	int ret = rk_nfc_read_page_hwecc(mtd, chip, NULL, 1, page);
+
+	if (ret < 0)
+		return ret;
+	/* OOB-only users (including bad-block checks) do not inspect stats. */
+	if (mtd->ecc_stats.failed != failed)
+		return -EBADMSG;
+	return ret;
 }
 
 static inline void rk_nfc_hw_init(struct rk_nfc *nfc)
@@ -788,8 +987,8 @@ static inline void rk_nfc_hw_init(struct rk_nfc *nfc)
 	/* Disable flash wp. */
 	writel(FMCTL_WP, nfc->regs + NFC_FMCTL);
 	/* Config default timing 40ns at 150 Mhz NFC clock. */
-	writel(0x1081, nfc->regs + NFC_FMWAIT);
-	nfc->cur_timing = 0x1081;
+	nfc->cur_timing = nfc->rk3026 ? 0x2082 : 0x1081;
+	writel(nfc->cur_timing, nfc->regs + NFC_FMWAIT);
 	/* Disable randomizer and DMA. */
 	writel(0, nfc->regs + nfc->cfg->randmz_off);
 	writel(0, nfc->regs + nfc->cfg->dma_cfg_off);
@@ -862,7 +1061,6 @@ static int rk_nfc_ecc_init(struct rk_nfc *nfc, struct nand_chip *chip)
 	}
 	ecc->steps = mtd->writesize / ecc->size;
 	ecc->bytes = DIV_ROUND_UP(ecc->strength * fls(8 * chip->ecc.size), 8);
-
 	rknand->metadata_size = NFC_SYS_DATA_SIZE * ecc->steps;
 
 	if (rknand->metadata_size < NFC_SYS_DATA_SIZE + 2) {
@@ -887,6 +1085,115 @@ static int rk_nfc_ecc_init(struct rk_nfc *nfc, struct nand_chip *chip)
 	ecc->layout->oobfree[0].length = rknand->metadata_size - NFC_SYS_DATA_SIZE - 2;
 	ecc->layout->oobfree[0].offset = 2;
 
+	return 0;
+}
+
+static int rk3026_boot_block_bad(struct mtd_info *mtd, loff_t ofs)
+{
+	struct nand_chip *chip = mtd_to_nand(mtd);
+	struct rk_nfc_nand_chip *rknand = rk_nfc_to_rknand(chip);
+	unsigned int pages = mtd->erasesize / mtd->writesize;
+	int page = (ofs >> chip->page_shift) & ~(pages - 1);
+	int i, ret;
+	u8 marker;
+
+	if (ofs < 0 || ofs >= (loff_t)rknand->boot_blks * mtd->erasesize)
+		return -EPERM;
+	/*
+	 * RKMTD's FF-padded boot pages preserve the physical spare marker.
+	 * Check the factory markers independently of BCH, including the second
+	 * and last pages. Full-page layouts occupying this spare byte remain
+	 * conservatively unwritable.
+	 *
+	 * Do not apply the normal MTD OOB/BBM mapping to these boot pages. The
+	 * vendor IDB uses both protected metadata words (the second is 476a6fa6
+	 * in the captured header), not an MTD bad-block marker at column 2094.
+	 * Continuation blocks can also start with payload/link metadata. Neither
+	 * metadata nor a damaged/erased header's BCH determines block health.
+	 * Raw and OOB-only writes are disabled for this boot-only controller;
+	 * it never creates software bad markers in the protected metadata.
+	 */
+	for (i = 0; i < 3; i++) {
+		ret = nand_read_page_op(chip, page + (i == 2 ? pages - 1 : i),
+					mtd->writesize, &marker, 1);
+		if (ret)
+			return ret;
+		if (marker != 0xff)
+			return 1;
+	}
+	return 0;
+}
+
+static int rk3026_erase_block(struct mtd_info *mtd, int page)
+{
+	struct nand_chip *chip = mtd_to_nand(mtd);
+	unsigned int pages = mtd->erasesize / mtd->writesize;
+	int ret;
+
+	if (page < 0 || page % pages)
+		return NAND_STATUS_FAIL;
+	/* The legacy callback gets a page; the operation helper takes a block. */
+	ret = nand_erase_op(chip, page / pages);
+	/* nand_erase_nand() tests status bits, not the helper's negative errno. */
+	return ret ? NAND_STATUS_FAIL : 0;
+}
+
+static int rk3026_block_markbad(struct mtd_info *mtd, loff_t ofs)
+{
+	struct nand_chip *chip = mtd_to_nand(mtd);
+	struct rk_nfc_nand_chip *rknand = rk_nfc_to_rknand(chip);
+	int ret;
+
+	/* Reject boot/tail blocks before the generic path could erase a marker. */
+	if (ofs < (loff_t)rknand->boot_blks * mtd->erasesize ||
+	    ofs >= mtd->size - (u64)NAND_BBT_SCAN_MAXBLOCKS * mtd->erasesize)
+		return -EPERM;
+	if (!rknand->data_bbt_ready || !chip->bbt)
+		return -ENODATA;
+	if (nand_isbad_bbt(mtd, ofs, 0))
+		return 0;
+
+	/* NO_OOB_BBM: persist the table, never erase/program the failing block. */
+	ret = nand_markbad_bbt(mtd, ofs);
+	if (ret) {
+		/* Avoid further BBT updates after a persistence failure. */
+		rknand->data_bbt_ready = false;
+	} else {
+		mtd->ecc_stats.badblocks++;
+	}
+	return ret;
+}
+
+static int rk3026_load_data_bbt(struct mtd_info *mtd)
+{
+	struct nand_chip *chip = mtd_to_nand(mtd);
+	struct rk_nfc_nand_chip *rknand = rk_nfc_to_rknand(chip);
+	static u8 primary[] = { 'B', 'b', 't', '0' };
+	static u8 mirror[] = { '1', 't', 'b', 'B' };
+	struct nand_bbt_descr desc = {
+		.options = NAND_BBT_LASTBLOCK | NAND_BBT_WRITE | NAND_BBT_2BIT |
+			   NAND_BBT_VERSION | NAND_BBT_PERCHIP | NAND_BBT_NO_OOB,
+		.len = 4,
+		.veroffs = 4,
+		.maxblocks = NAND_BBT_SCAN_MAXBLOCKS,
+	};
+	int ret;
+
+	if (chip->ecc.strength != 40)
+		return -EINVAL;
+	rknand->bbt_td = desc;
+	rknand->bbt_md = desc;
+	rknand->bbt_td.pattern = primary;
+	rknand->bbt_md.pattern = mirror;
+	chip->bbt_td = &rknand->bbt_td;
+	chip->bbt_md = &rknand->bbt_md;
+	chip->bbt_options = NAND_BBT_USE_FLASH | NAND_BBT_NO_OOB |
+			    NAND_BBT_NO_OOB_BBM | NAND_BBT_LOAD_ONLY;
+	ret = nand_default_bbt(mtd);
+	if (ret)
+		return ret;
+	chip->bbt_options &= ~NAND_BBT_LOAD_ONLY;
+	rknand->data_bbt_ready = true;
 	return 0;
 }
 
@@ -948,7 +1255,7 @@ static int rk_nfc_nand_chip_init(ofnode node, struct rk_nfc *nfc, int devnum)
 
 	mtd = nand_to_mtd(chip);
 	mtd->owner = THIS_MODULE;
-	mtd->dev->parent = dev;
+	mtd->dev = dev;
 
 	nand_set_controller_data(chip, nfc);
 
@@ -972,6 +1279,26 @@ static int rk_nfc_nand_chip_init(ofnode node, struct rk_nfc *nfc, int devnum)
 	ret = nand_scan_ident(mtd, nsels, NULL);
 	if (ret)
 		return ret;
+	if (nfc->rk3026) {
+		static const u8 expected[] = {0x2c, 0x44, 0x44, 0x4b, 0xa9, 0x00};
+		u8 id[sizeof(expected)];
+
+		chip->select_chip(mtd, 0);
+		ret = nand_readid_op(chip, 0, id, sizeof(id));
+		chip->select_chip(mtd, -1);
+		if (ret || nsels != 1 || memcmp(id, expected, sizeof(id)) ||
+		    mtd->writesize != 8192 || mtd->oobsize != 744 ||
+		    mtd->erasesize != 0x200000 || mtd->size != 0x100000000ULL ||
+		    (ecc->strength != 24 && ecc->strength != 40) || ecc->size != 1024)
+			return -ENODEV;
+		/* No auto-created on-flash BBT on occupied or blank boot media. */
+		chip->options |= NAND_SKIP_BBTSCAN;
+		chip->bbt_options = 0;
+		chip->block_bad = rk3026_boot_block_bad;
+		chip->erase = rk3026_erase_block;
+		/* This exact ID uses feature 0x89 modes 1..7 in the board's loader. */
+		rknand->read_retry_modes = 7;
+	}
 
 	ret = rk_nfc_ecc_init(nfc, chip);
 	if (ret) {
@@ -984,6 +1311,8 @@ static int rk_nfc_nand_chip_init(ofnode node, struct rk_nfc *nfc, int devnum)
 
 	ret = ofnode_read_u32(node, "rockchip,boot-ecc-strength", &tmp);
 	rknand->boot_ecc = ret ? ecc->strength : tmp;
+	if (nfc->rk3026 && (rknand->boot_blks != 16 || rknand->boot_ecc != 24))
+		return -EINVAL;
 
 	if (!nfc->page_buf) {
 		nfc->page_buf = kzalloc(NFC_MAX_PAGE_SIZE, GFP_KERNEL);
@@ -1014,6 +1343,15 @@ static int rk_nfc_nand_chip_init(ofnode node, struct rk_nfc *nfc, int devnum)
 	if (ret) {
 		dev_err(dev, "nand_scan_tail failed: %d\n", ret);
 		return ret;
+	}
+	if (nfc->rk3026) {
+		mtd->_block_markbad = rk3026_block_markbad;
+		if (ofnode_read_bool(node, "nand-on-flash-bbt")) {
+			ret = rk3026_load_data_bbt(mtd);
+			if (ret)
+				dev_warn(dev, "cannot load existing BBT (%d)\n",
+					 ret);
+		}
 	}
 
 	return nand_register(devnum, mtd);
@@ -1146,6 +1484,10 @@ static struct nfc_cfg nfc_v9_cfg = {
 
 static const struct udevice_id rk_nfc_id_table[] = {
 	{
+		.compatible = "rockchip,rk3026-nfc",
+		.data = (unsigned long)&nfc_v6_cfg
+	},
+	{
 		.compatible = "rockchip,px30-nfc",
 		.data = (unsigned long)&nfc_v9_cfg
 	},
@@ -1167,6 +1509,7 @@ static int rk_nfc_probe(struct udevice *dev)
 
 	nfc->cfg = (void *)dev_get_driver_data(dev);
 	nfc->dev = dev;
+	nfc->rk3026 = device_is_compatible(dev, "rockchip,rk3026-nfc");
 
 	nfc->regs = dev_read_addr_ptr(dev);
 	if (!nfc->regs) {
